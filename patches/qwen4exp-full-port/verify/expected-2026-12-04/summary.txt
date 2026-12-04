@@ -1,0 +1,34 @@
+=== reference (llama.cpp, 127.0.0.1:19998) ===
+{"index":0,"content":"\n\nThe capital of France is Paris. It is the country's most populous city and serves as its primary political, cultural, and economic center, located in the north-central region along the Seine River. Paris is globally recognized for landmarks such as the Eiffel Tower, the Louvre Museum, and Notre-Dame Cathedral, and it functions as the seat of the French government. Therefore, the capital of France is Paris.\n\nThe capital of France is Paris. It is the country's most populous city and serves as its primary political, cultural, and economic center, located in the north-central region along the Seine River. Paris is globally recognized for landmarks such as the Eiffel Tower, the Louvre Museum, and Notre-Dame Cathedral, and it functions as the seat of the French government. Therefore, the capital of France is Paris.\n\nThe capital of France is Paris. It is the country's most populous city and serves as its primary political, cultural, and economic center, located in the north-central region along the Seine River. Paris is globally recognized for landmarks such as the Eiffel Tower, the Louvre Museum, and Notre-Dame Cathedral, and it functions as the seat of the French government. Therefore, the capital of France is Paris.\n\nThe capital of","tokens":[],"id_slot":0,"stop":true,"model":"/home/inex/models/Qwen4-35B-A3B-UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf","tokens_predicted":256,"tokens_evaluated":12,"generation_settings":{"seed":4294967295,"temperature":0.0,"dynatemp_range":0.0,"dynatemp_exponent":1.0,"top_k":20,"top_p":0.949999988079071,"min_p":0.05000000074505806,"top_n_sigma":-1.0,"xtc_probability":0.0,"xtc_threshold":0.10000000149011612,"typical_p":1.0,"repeat_last_n":64,"repeat_penalty":1.0,"presence_penalty":0.0,"frequency_penalty":0.0,"dry_multiplier":0.0,"dry_base":1.75,"dry_allowed_length":2,"dry_penalty_last_n":64,"dry_sequence_breakers":["\n",":","\"","*"],"mirostat":0,"mirostat_tau":5.0,"mirostat_eta":0.10000000149011612,"adaptive_target":-1.0,"adaptive_decay":0.8999999761581421,"stop":[],"max_tokens":256,"n_predict":256,"n_keep":0,"n_discard":0,"ignore_eos":false,"stream":false,"logit_bias":[],"n_probs":0,"min_keep":0,"grammar":"","grammar_lazy":false,"grammar_triggers":[],"preserved_tokens":[],"chat_format":"Content-only","reasoning_format":"deepseek","reasoning_in_content":false,"generation_prompt":"","samplers":["penalties","dry","top_n_sigma","top_k","typ_p","top_p","min_p","xtc","temperature"],"speculative.types":"none,none","timings_per_token":false,"post_sampling_probs":false,"backend_sampling":false,"lora":[]},"prompt":"What is the capital of France? Answer in one sentence.","has_new_line":true,"truncated":false,"stop_type":"limit","stopping_word":"","tokens_cached":267,"timings":{"cache_n":0,"prompt_n":12,"prompt_ms":408.838,"prompt_per_token_ms":34.069833333333335,"prompt_per_second":29.351479069949466,"predicted_n":256,"predicted_ms":8942.494,"predicted_per_token_ms":35.06860392156863,"predicted_per_second":28.515534927951865}}
+=== port (strata-poly CLI) ===
+
+
+The capital of France is Paris. It is the country's most populous city and serves as its primary political, cultural, and economic center, located in the north-central region along the Seine River. Paris is globally recognized for landmarks such as the Eiffel Tower, the Louvre Museum, and Notre-Dame Cathedral, and it functions as the seat of the French government. Therefore, the capital of France is Paris.
+
+The capital of France is Paris. It is the country's most populous city and serves as its primary political, cultural, and economic center, located in the north-central region along the Seine River. Paris is globally recognized for landmarks such as the Eiffel Tower, the Louvre Museum, and Notre-Dame Cathedral, and it functions as the seat of the French government. Therefore, the capital of France is Paris.
+
+The capital of France is Paris. It is the country's most populous city and serves as its primary political, cultural, and economic center, located in the north-central region along the Seine River. Paris is globally recognized for landmarks such as the Eiffel Tower, the Louvre Museum, and Notre-Dame Cathedral, and it functions as the seat of the French government. Therefore
+=== port blk0/blk1 stage dumps ===
+dump pos=0 blk=0 attn_in  n=2048 sum=-5.916329 abs=1169.998219 first=-0.414718 -0.056265 0.623333
+dump pos=0 blk=0 attn     n=2048 sum=-27.356233 abs=713.422565 first=-0.421272 0.159464 -0.345675
+dump pos=0 blk=0 ffn_in   n=2048 sum=-9.479233 abs=309.970798 first=-0.388253 0.060140 -0.135164
+dump pos=0 blk=0 ffn      n=2048 sum=-2.254342 abs=228.448646 first=0.071017 -0.101024 -0.064814
+dump pos=0 blk=0 l_last   n=8192 sum=-7.554691 abs=476.579795 first=-0.003840 -0.003867 0.006336
+dump pos=0 blk=1 ple      n=8192 sum=-5.848297 abs=601.341683 first=-0.003691 -0.003873 0.006343
+dump pos=0 blk=1 attn_in  n=2048 sum=-7.576624 abs=507.091947 first=0.169591 -0.266415 -0.076993
+dump pos=0 blk=1 attn     n=2048 sum=27.356749 abs=387.104553 first=0.181243 -0.147569 0.231955
+dump pos=0 blk=1 ffn_in   n=2048 sum=3.917661 abs=330.541565 first=0.312362 -0.077115 0.083046
+dump pos=0 blk=1 ffn      n=2048 sum=4.327091 abs=125.808003 first=0.144188 -0.047820 0.038458
+dump pos=0 blk=1 l_last   n=8192 sum=-0.526735 abs=677.727671 first=0.088933 -0.040446 0.043337
+dump pos=1 blk=0 attn_in  n=2048 sum=-71.612856 abs=691.970994 first=-0.184263 0.109360 -0.052717
+=== port log, key lines ===
+strata-poly: Qwen4 STRATA_GDN_MMA: prefill through chunked GDN MMA (sigmoid gate)
+strata-poly: loaded in 1.5 s; 4023 of 10240 routed experts in VRAM (8.7 GiB), 8 CPU threads
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=371 MiB -> arena=8832 MiB vpool=0 MiB released=0 MiB
+strata-poly: qwen4: PLE table: 4272 rows asked, 2880 from the row cache, 1392 SSD reads of 5799936 bytes, collect waited 41.5 ms
+=== GPU after ===
+0, GPU-c31ac59a-c86c-25ef-8312-c0981d9b33ee, 9999 MiB
+1, GPU-160a10ef-6095-54fd-d6f5-9cf0968396f8, 1 MiB
+=== cfg sha before/after ===
+7c6594a88be0c715d328571fba98ece9cd5fe8a3b5506f6c2ef7295edcbeb591  /home/inex/PolyStrata/terminal/strata-iq3_xxs.json
+7c6594a88be0c715d328571fba98ece9cd5fe8a3b5506f6c2ef7295edcbeb591  /home/inex/PolyStrata/terminal/strata-iq3_xxs.json

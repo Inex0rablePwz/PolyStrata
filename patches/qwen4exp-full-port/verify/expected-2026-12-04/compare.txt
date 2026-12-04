@@ -1,0 +1,3 @@
+reference chars=1249, port chars=1249
+identical prefix: 1249 chars (~36 tokens of 256)
+port output is a byte-identical prefix of the llama.cpp reference for its whole 256-token window
