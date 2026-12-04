@@ -1,0 +1,2180 @@
+From eeccf0ee40dd1b39d8bdbbb0f5a7fa70265247a3 Mon Sep 17 00:00:00 2001
+From: VecSzn <82099364+VecSzn@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 16:29:33 +0000
+Subject: [PATCH] [Engine] qwen4exp: run Qwen4-35B-A3B end to end, the PLE over
+ the Flash Next table reader
+
+New poly architecture engine/src/poly/qwen4exp.{hpp,cpp}, a Qwen35 derivation: 41 hybrid
+layers (GDN with a sigmoid output gate via Qwen35's new gate_silu_, an attention every
+fourth), 4-stream hyper-connections, routed + shared MoE with CPU expert offload, and
+layer 1's PLE.  The PLE hashes n-grams 2..3 on the host and reads the 160M-row Q5_1 table
+through strata::ngram::PleReader - the same Direct/O_DIRECT reader and row cache the Flash
+Next serve uses, with its keepalive defaults - then runs new ple_mix and ple_conv_add
+kernels; the conv state is persistent and chunk-exact.  Qwen35 loses final/private so the
+derivation can hook load_layer/gdn; --kv q8_0/q4_0 accept the new arch; a file without an
+output norm (qwen4exp carries it in the final mixer) leaves the Dev empty.
+
+Verified: blk0/blk1 stage sums match a float CPU reference within quant noise (PLE on:
+blk1 attn_in -7.4835 vs -7.4789 expected; without the PLE it is -16.4); a 256-token greedy
+run matched llama.cpp token for token for 141 tokens, then parted onto its own coherent
+continuation.  Not ported yet: the QSA k-pool indexer (dense attention matches below its
+top_k 2048) and the MTP block (draft forced off); docs/qwen4exp-port/PLE.md spells out
+the mechanism and the expected divergences.  The tokenizer patch teaches
+terminal/tools/strata_tokenizer.py the qwen4 pre-tokenizer (qwen35 pattern, ignore_merges).
+---
+ docs/qwen4exp-port/PLE.md              | 111 +++
+ docs/qwen4exp-port/README.md           | 109 +++
+ docs/qwen4exp-port/TENSOR-MAP.md       |  85 +++
+ docs/qwen4exp-port/tensor-layout.txt   | 914 +++++++++++++++++++++++++
+ engine/cmake/strata_poly.cmake         |   8 +-
+ engine/include/strata/poly/kernels.hpp |  21 +-
+ engine/src/poly/engine.cpp             |  20 +-
+ engine/src/poly/kernels.cu             |  96 ++-
+ engine/src/poly/qwen35.cpp             |   8 +-
+ engine/src/poly/qwen35.hpp             |   6 +-
+ engine/src/poly/qwen4exp.cpp           | 366 ++++++++++
+ engine/src/poly/qwen4exp.hpp           | 129 ++++
+ terminal/tools/strata_tokenizer.py     |   4 +-
+ 13 files changed, 1846 insertions(+), 31 deletions(-)
+ create mode 100644 docs/qwen4exp-port/PLE.md
+ create mode 100644 docs/qwen4exp-port/README.md
+ create mode 100644 docs/qwen4exp-port/TENSOR-MAP.md
+ create mode 100644 docs/qwen4exp-port/tensor-layout.txt
+ create mode 100644 engine/src/poly/qwen4exp.cpp
+ create mode 100644 engine/src/poly/qwen4exp.hpp
+
+diff --git a/docs/qwen4exp-port/PLE.md b/docs/qwen4exp-port/PLE.md
+new file mode 100644
+index 000000000..37a2004d6
+--- /dev/null
++++ b/docs/qwen4exp-port/PLE.md
+@@ -0,0 +1,111 @@
++# Qwen4Exp PLE (per-layer embeddings) in the poly port
++
++Status: **implemented and numerically verified** against a float CPU reference
++(`/tmp/opencode/q4_cpu_ref.py`) and against llama.cpp's greedy outputs.  The n-gram table reads run
++through `strata::ngram::PleReader`, the same direct-from-SSD reader the Flash Next serve uses, with
++the serve's own defaults.  The port is per-token identical to the reference down to quantization
++noise at the PLE layer; it is not yet bit-identical to llama.cpp end to end (see *Not yet ported*).
++
++## What the PLE is in this model
++
++`ple.layers=[1]`: the block embedding of layer 1 only.  Before layer 1's mixer, llama.cpp's
++`build_ple` (llama.cpp `src/models/qwen4exp.cpp`) adds a retrieved-plus-gated-plus-convolved n-gram
++embedding to the four hyper-connection streams:
++
++- every token hashes its n-grams 2 and 3 to 8 heads each - 16 table rows in head order;
++- the rows dequantize to 16 x `head_dim` = 8192 floats, the `ple_key` gemv reads them into the four
++  streams' queries, the `ple_value` gemv into their values;
++- each stream gates `sigmoid(sign(s) * sqrt(clamp(|s|, 1e-6)))` where `s` is the grouped_norm'd query
++  dotted with the grouped_norm'd value, scales the value by it, group-norms again with the conv norm;
++- a depthwise causal conv (kernel 4, dilation 3: taps at t-9, t-6, t-3, t) runs over each stream's
++  2048 channels with persistent state, and `res_hc += gated + conv_out` **before** the block's
++  attention mixer consumes the stack.
++
++The port runs this at `il == ple_il_` inside `Qwen4Exp::step`, exactly where llama.cpp's graph
++inserts it, and passes its own multi-stream `res` as `hidden` - the CPU reference originally tiled a
++single stream there, which is wrong: llama.cpp feeds the real four streams.
++
++## Row hashes (host side)
++
++`Qwen4Exp::ple_rows` transcribes llama.cpp's `llm_graph_input_qwen4exp_ple::set_input`:
++
++- window = the token and its two predecessors; a position before the sequence start contributes
++  TOKEN_NULL, an EOS at a predecessor cuts that position **and every older one**, and the token's own
++  EOS does not cut its own context;
++- a gram hashes as `XOR_j (token_j * multiplier_j)` mod 2^64 with the GGUF's
++  `ple.layer_multipliers`;
++- a head's row is `mixed % ple.head_vocab_sizes[h] + ple.head_offsets[h]` - a true modulo against
++  each head's own vocabulary size (10,000,019 .. 10,000,339), not a mask.  Heads 0..7 are gram 2,
++  8..15 gram 3, matching the head order llama.cpp gathers `emb_p` in.
++
++`ple_toks_` records the sequence's tokens so predecessors resolve; it resets with the conv state at
++`pos_ == 0`.
++
++## Table reads: the Flash Next mechanism
++
++The 160,003,584-row table lives in shard 00002 (15.4 GB of Q5_1 rows, 96 B per row at head_dim 128) -
++far past any reasonable resident size, and the same physical layout Flash Next's n-gram PLE uses.
++The port reads it through `strata::ngram::PleReader` (`engine/include/strata/ngram/ple_reader.hpp`),
++not a mapped gather:
++
++- `open(path, table_offset, n_rows, max_inflight=256, cache_rows=1<<20, ..., io_thread=true)`,
++  `set_keepalive(100 ms, 60 s)` - the values `terminal/strata-iq3_xxs.json`'s serve runs with;
++- Direct mode: an O_DIRECT `pread` thread pool that bypasses the page cache and keeps the file's few
++  GB of hot rows out of the 60 GB host RAM; rows land in the reader's LRU row cache (~100 MB at 96
++  B/row);
++- per chunk of `kPleTok = 16` tokens, `ple_apply` issues `m * 16` rows and collects them into a
++  pinned raw buffer (the reader dedupes and sorts pages for the parallel preads), dequantizes Q5_1 to
++  floats in head order on the host, and uploads one contiguous 16 x 8192 block.
++
++`Qwen4Exp`'s destructor prints the reader's statistics the way the Flash Next serve reports its
++n-gram reads.  Measured over the 268-token smoke run (12 prompt + 256 greedy):
++
++    PLE table: 4272 rows asked, 1088 from the row cache, 3184 SSD reads of 13275136 bytes,
++               3184 rows cached, collect waited 95.6 ms
++
++4272 = 267 PLE tokens x 16 rows; 13275136 = 3184 x 96 B; 95.6 ms of collect waits over 267 tokens
++(~0.36 ms/token) hides inside the block's other work.  The row cache's 1088 hits are the prompt
++re-hash at the first decode step, where rows repeat.
++
++One harness note inherited from the engine: `reset_call()` runs before the step's token ids are
++bound, so rows cannot be issued before the first chunk of a call; the reader's io thread provides the
++intra-chunk overlap instead.  A batched `step()` (rows_of_, where a row belongs to no single token
++history) skips the PLE with a once-logged warning.
++
++## Kernels and weights
++
++- `ple_mix` (`engine/src/poly/kernels.cu`): one block per (token, stream) - grouped_norm of key and
++  query over the 4 x 2048 stack, dot into `s`, the sign-sqrt gate, `gated`, and the normed output
++  (scaled by `|gate| * rms(value)` the way llama.cpp's grouped_norm divides);
++- `ple_conv_add`: per channel window, the persistent `9 x 8192` conv state plus the chunk's new rows
++  in registers, the three dilated taps with SiLU applied sequentially (tap t-3 sees this chunk's
++  rows), `res[...] += gated + conv_out`, and the state advanced - chunk boundaries exact;
++- weights: `blk.1.ple_{key,value}.weight` upload as BF16 `kFloatMat` (staying BF16 on device), the
++  three `ple_norm_*` and `ple_conv1d` as `kF32`; `ple_conv1d` is flat `[channel*4 + tap]` on device,
++  matching the conv kernel's indexing.
++
++## Numerical check (pos 0, token 0)
++
++CPU float reference vs the port's `--dump-layers` at the PLE layer:
++
++| row | reference sum / abs | port sum / abs |
++|---|---|---|
++| `ple_gated` | 3.1417 / 256.79 | 3.1881 / 260.58 |
++| `ple_normed` | 47.6939 / 3384.73 | 47.6925 / 3384.65 |
++| `ple_res` | -5.6762 / 601.47 | -5.6771 / 603.48 |
++| blk1 `attn_in` | -7.4789 / 506.44 | -7.4835 / 506.10 |
++
++The residuals sit inside the bf16-weight, Q8_1-activation quantization noise; without the PLE the
++same `attn_in` sum is -16.4 against the reference's -7.5, so the mechanism's magnitude and sign both
++verify.  The greedy smoke run matched llama.cpp's reference token for token for the first 141
++generated tokens and then parted onto its own coherent continuation.
++
++## Not yet ported (expected divergences)
++
++- the QSA k-pool indexer (`blk.N.indexer.*`, `compress_ratios=4` on every attention layer).  Below
++  the indexer's top_k (2048) it selects every block, so dense attention gives the same sums - that
++  is why short runs match - but the port has no k-pool and the divergence of long runs starts there
++  and in accumulated quantization noise, not in the PLE;
++- the MTP block (`blk.40.nextn.*`): draft is forced off before `load_shape()`.
++
++Neither is a PLE gap; the PLE runs for every token of every single-sequence step.
+diff --git a/docs/qwen4exp-port/README.md b/docs/qwen4exp-port/README.md
+new file mode 100644
+index 000000000..a50a04fa7
+--- /dev/null
++++ b/docs/qwen4exp-port/README.md
+@@ -0,0 +1,109 @@
++# Qwen4-35B-A3B (`qwen4exp`) PolyStrata port
++
++Status: **running**. The runtime port (`engine/src/poly/qwen4exp.*`) loads and generates: 41 layers, hybrid GDN/full attention, hyper-connections, routed+shared MoE with CPU expert offload, and the layer-1 PLE over the Flash Next n-gram SSD reader (see [PLE.md](PLE.md)). A 256-token greedy run matched llama.cpp token for token for 141 tokens, then diverged coherently. Not ported yet: the QSA k-pool indexer and the MTP block (draft forced off). Tensor map, metadata dump and tokenizer are done. This document is the working log for porting `unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M` to PolyStrata's poly engine.
++
++## Target model
++
++- GGUF: `/home/inex/models/Qwen4-35B-A3B-UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf` (+ shard 00002)
++- Architecture: `qwen4exp`
++- Family: `qwen35moe`-like MoE+hybrid attention, but **not** compatible with existing `poly/qwen35.cpp`
++- Size: ~41 GiB UD-Q5_K_M, 2 shards, 912 tensors
++- Context in metadata: 1,048,576; practical local VRAM limits apply (12GB 3080 Ti cannot hold full weights).
++
++## What already works
++
++- **llama.cpp** updated build can run this GGUF with CPU MoE offload:
++  - `/home/inex/llama.cpp/build/bin/llama-server` (v1.1.0-dev build 308, commit 72a780e)
++  - Working command: `CUDA_VISIBLE_DEVICES=1 ... -ngl 99 -c 4096 -ot ".ffn_.*_exps.=CPU" -b 2048 -ub 512 -fa on --threads 6 --threads-batch 12 --prio 2 --jinja`
++  - Isolated short-prompt decode ~25-26 tok/s; prompt speed varies.
++- **PolyStrata tokenizer**: patched `terminal/tools/strata_tokenizer.py` to recognize `tokenizer.ggml.pre=qwen4` as Qwen35 pre-tokenizer pattern with `ignore_merges=true`. Roundtrip check passed.
++
++## What blocks PolyStrata poly engine
++
++`tools/qwen4_intake.py` verdict: `CASE C: port first`.
++
++Observed blockers from intake/report:
++- 363 tensors not named by Qwen3.6-35B-A3B layout (`hc_*`, `ple_*`, `indexer_*`, `attn_qkv_gate`, etc.).
++- 204 tensors expected by Qwen3.6 layout missing.
++- 1 reshape mismatch: `blk.40.nextn.hnorm.weight` `[8192]` vs `[2048]`.
++- Dense BF16 MMVQ/native kernel blocker reported by intake for some tensors.
++- Runtime: `strata-poly` rejects `qwen4exp` as unsupported architecture.
++
++## Key architecture differences (from GGUF metadata / refs)
++
++- Hyper-connections: `hyper_connection.count=4`, `low_rank=256`, output HC tensors.
++- PLE (per-layer embeddings / n-gram hash): `ple.*` keys, `ple.layers=[1]`, `ngram_size=3`, `heads_per_ngram=8`, `conv_kernel=4`, head offsets/vocab sizes/multipliers, image token id.
++- Indexer/QSA: `attention.indexer.*`, `attention.compress_ratios`, recurrent/full layer mix.
++- Hybrid layers: 41 blocks total, `nextn_predict_layers=1`; recurrent layers per `attention.recurrent_layers`; full attention interval 4.
++- SSM/GDN-like params present (`ssm.*`), but tensor naming differs from Qwen3.5 poly layout (`attn_qkv_gate`, `ssm_beta_alpha.weight`, no `attn_norm/post_attention_norm/ssm_alpha/ssm_beta` as Qwen35 expects).
++- Tokenizer: `gpt2` model, `pre=qwen4`, same vocab as Flash-Next; `ignore_merges=true` like glm4 behavior in llama.cpp.
++
++## Tensor layout (normalized)
++
++See `tensor-layout.txt` generated from GGUF. Summary:
++
++- Common per-block routed FFN tensors exist: `ffn_gate_inp`, `ffn_{gate,up,down}_exps`, shared expert tensors.
++- Full-attention blocks have `attn_q/k/v`, norms, output, indexer projections/norms.
++- Recurrent blocks have `attn_qkv_gate`, `ssm_*`, `hc_*`.
++- PLE appears only on block 1.
++- Nextn/MTP block 40 has `nextn.*` tensors.
++- Global: `token_embd.weight`, `output.weight`, `output_hc_*`.
++
++## Reference code
++
++- llama.cpp reference: `/home/inex/llama.cpp/src/models/qwen4exp.cpp`, `/home/inex/llama.cpp/src/llama-vocab.cpp` (`qwen4` pretokenizer = QWEN35 + ignore_merges).
++- PolyStrata third_party: `engine/third_party/strata-llama/src/models/qwen4exp.cpp` (same shape of implementation), gguf-py conversion has `qwen4exp.py`.
++- PolyStrata poly engine: `engine/src/poly/engine.cpp` dispatch, `engine/src/poly/qwen35.*` closest existing hybrid MoE implementation.
++- PolyStrata generate/split have partial qwen4exp awareness, but poly CUDA engine does not.
++
++## Port strategy
++
++1. **Document & map** (this folder). Keep status honest.
++2. **Tokenizer/tools** - done for `strata_tokenizer.py`.
++3. **Arch detection** - make poly engine recognize `qwen4exp` and route to dedicated implementation/stub with clear diagnostics.
++4. **Minimal skeleton** - add `engine/src/poly/qwen4exp.hpp/.cpp` (or equivalent), wire CMake/build, compile.
++5. **Weight loading** - map GGUF tensors to runtime structures, including HC/PLE/indexer/MTP.
++6. **Graph/runtime** - implement forward pass. Reuse existing kernels where possible; add missing kernels for HC/PLE/indexer/QSA as needed.
++7. **Validation** - compare logits/tokens against llama.cpp on small prompts, then benchmark.
++
++## Risks / constraints
++
++- This is a large engine port, not a config-only change.
++- 12GB VRAM is insufficient for full 42GB weights; expect CPU offload/mmap/partial residency design constraints.
++- PolyStrata local repo has dirty/untracked files; avoid touching unrelated files.
++- Live `:8080` must remain stable; isolated tests only.
++- `terminal/strata-iq3_xxs.json` must remain byte-for-byte untouched.
++
++## Files touched so far
++
++- `terminal/tools/strata_tokenizer.py` - added `qwen4` pretokenizer + ignore_merges.
++- `docs/qwen4exp-port/*` - this documentation.
++
++## Next concrete steps
++
++- [x] Generate full tensor map and metadata dump (`tensor-layout.txt` 912 tensors verified byte-for-byte against a second parser; `metadata.json` is now valid JSON with the full header metadata; type names follow the `ggml.h` enum, which has gaps - an earlier parser draft misnamed quant types).
++- [ ] Add `qwen4exp` architecture recognition in `engine/src/poly/engine.cpp`.
++- [ ] Add skeleton `qwen4exp` engine class and CMake wiring.
++- [ ] Map tensor names to loader structs.
++- [ ] Implement HC residual/mixer path.
++- [ ] Implement PLE n-gram embedding path.
++- [ ] Implement indexer/QSA attention path.
++- [ ] Implement MTP/nextn block handling.
++- [ ] Add isolated smoke test command/logging.
++
++## Status log
++
++- 2026-12-04: llama.cpp `72a780e` (build 308) ran this GGUF isolated on port 19998 against the 3080 Ti
++  (selected by UUID `GPU-160a10ef-6095-54fd-d6f5-9cf0968396f8`, not by `CUDA_VISIBLE_DEVICES=1` - that
++  bound the wrong card): `-ngl 99 -ot ".ffn_.*_exps.=CPU" -c 4096 -b 2048 -ub 512 -fa on --threads 6
++  --threads-batch 12 --prio 2 --jinja`, ~33 tok/s generation. Server stopped afterwards; `:8080` untouched.
++- 2026-12-04: `metadata.json` regenerated from the GGUF headers (was malformed); `tensor-layout.txt` verified
++  against a second parser (all 911 shard-1 tensors match; `per_layer_token_embd.weight` from shard 2 appended);
++  `TENSOR-MAP.md` rewritten from the verified dump.
++- 2026-12-04: GGUF v3 layout note: KV metadata comes before the tensor infos; ggml type enum has gaps
++  (`Q5_0=6 ... Q5_1=7 ... Q5_K=13 ... BF16=30`), so a dense type table misnames quants. Parser: `/tmp/opencode/q4_gguf.py`.
++- In progress: `engine/src/poly/qwen4exp.hpp/.cpp` skeleton exists but does not compile yet. Unconfirmed static
++  analysis: hyper-connection kernels `gr_read`/`gr_write` exist in `engine/include/strata/kernels/gr.hpp`
++  (dense engine); whether the poly target can link them is being verified, as are the exact poly kernel signatures.
++- Open decision: the PLE table is 15.36 GB (Q5_1, shard 2) and free host RAM is ~7 GB - the port must either
++  mmap-gather it or skip `blk.1.ple.*` in the first runnable pass. Documented either way.
+diff --git a/docs/qwen4exp-port/TENSOR-MAP.md b/docs/qwen4exp-port/TENSOR-MAP.md
+new file mode 100644
+index 000000000..0b54e2500
+--- /dev/null
++++ b/docs/qwen4exp-port/TENSOR-MAP.md
+@@ -0,0 +1,85 @@
++# Qwen4-35B-A3B (`qwen4exp`) tensor map
++
++Source: `unsloth/Qwen4-35B-A3B-GGUF/UD-Q5_K_M`, GGUF v3, 2 shards.
++Shard 1 carries 911 tensors; shard 2 carries only `per_layer_token_embd.weight`.
++All shapes and types below are read from the file headers (parser: `/tmp/opencode/q4_gguf.py`,
++type names per llama.cpp `ggml.h`); full per-tensor dump: `tensor-layout.txt`, machine-readable: `metadata.json`.
++
++## Global tensors
++
++| GGUF | Dims | Type | Notes |
++|---|---|---|---|
++| `token_embd.weight` | `[2048, 248320]` | Q5_K | token embeddings |
++| `output.weight` | `[2048, 248320]` | Q8_0 | not tied, present explicitly |
++| `output_hc_norm.weight` | `[8192]` | F32 | final HC norm (= 4 streams x 2048, flat) |
++| `output_hc_down.weight` | `[8192, 256]` | Q8_0 | final HC down (low-rank 256) |
++| `output_hc_up.weight` | `[256, 8192]` | Q8_0 | final HC up |
++| `per_layer_token_embd.weight` | `[128, 160003584]` | Q5_1 | PLE n-gram table, shard 2, 15.36 GB (16 heads x ~10M rows x 128 dims) |
++
++## Per-block tensors (41 blocks)
++
++### Hyper-connection (all 41 blocks)
++- `blk.N.hc_attn_norm.weight` `[8192]` F32 - flat `4 x 2048`, gamma pre-folded to `1+w`
++- `blk.N.hc_attn_down_inject.weight` `[8192, 260]` Q8_0/Q6_K - rows `0..255` = low-rank down, last 4 = inject
++- `blk.N.hc_attn_up.weight` `[256, 8192]` Q6_K/Q8_0 - gate up projection
++- same four for `hc_ffn_*`
++
++### Recurrent/GDN blocks (30 blocks: 0-2,4-6,8-10,...,36-38)
++- `blk.N.attn_qkv_gate.weight` `[2048, 12288]` Q6_K - combined qkv (8192 rows) + output gate z (4096 rows)
++- `blk.N.ssm_conv1d.weight` `[4, 8192]` F32 - depthwise conv, kernel 4
++- `blk.N.ssm_beta_alpha.weight` `[2048, 64]` Q8_0 - combined beta (32 rows) + alpha (32 rows)
++- `blk.N.ssm_a` `[32]` F32, `blk.N.ssm_dt.bias` `[32]` F32
++- `blk.N.ssm_norm.weight` `[128]` F32 - per-head group norm
++- `blk.N.ssm_out.weight` `[4096, 2048]` Q8_0 - output projection
++
++### Full attention blocks (11 blocks: 3,7,11,15,19,23,27,31,35,39,40)
++- `blk.N.attn_q.weight` `[2048, 8192]` - query (16 x 256) + gate (16 x 256), like Qwen3Next
++- `blk.N.attn_k.weight` `[2048, 512]`, `blk.N.attn_v.weight` `[2048, 512]` - 2 KV heads x 256
++- `blk.N.attn_output.weight` `[4096, 2048]`
++- `blk.N.attn_q_norm.weight` `[256]` F32, `blk.N.attn_k_norm.weight` `[256]` F32
++- types: Q6_K or Q8_0 per layer (Unsloth dynamic mix)
++- Indexer/QSA (deferred in the first port pass): `indexer.q_proj` `[2048, 512]` BF16,
++  `indexer.k_proj` `[2048, 128]` BF16, `indexer.q_norm`/`indexer.k_norm` `[128]` F32
++
++### PLE block (block 1 only, `ple.layers=[1]`)
++- `blk.1.ple_key.weight` `[2048, 8192]` BF16
++- `blk.1.ple_value.weight` `[2048, 2048]` BF16
++- `blk.1.ple_conv1d.weight` `[4, 8192]` F16 (note: F16, not F32)
++- `blk.1.ple_norm_key/query/conv.weight` `[8192]` F32
++- table side: `per_layer_token_embd.weight` above; hashed 3-gram lookup, 16 heads (`ple.head_offsets` len 16)
++
++### MoE (all 41 blocks)
++- `blk.N.ffn_gate_inp.weight` `[2048, 256]` F32 (router), `blk.N.ffn_gate_inp_shexp.weight` `[2048]` F32
++- `blk.N.ffn_gate_exps/ffn_up_exps.weight` `[2048, 512, 256]` Q5_K/Q6_K; `ffn_down_exps` `[512, 2048, 256]` Q6_K
++- shared expert: `ffn_gate_shexp/up_shexp` `[2048, 512]`, `ffn_down_shexp` `[512, 2048]` Q6_K/Q8_0
++
++### Nextn/MTP head (block 40, which is also a full-attention block)
++- `blk.40.nextn.eh_proj.weight` `[4096, 2048]` Q6_K
++- `blk.40.nextn.enorm.weight` `[2048]` F32, `blk.40.nextn.hnorm.weight` `[8192]` F32
++- `blk.40.nextn.hc_head_norm.weight` `[8192]` F32, `hc_head_down` `[8192, 256]` Q6_K, `hc_head_up` `[256, 8192]` Q6_K
++
++## Geometry / metadata (from shard 1 header)
++
++- `block_count=41` (40 main layers + 1 nextn draft), `nextn_predict_layers=1`
++- `embedding_length=2048`, `n_vocab=248320`, `context_length=1048576`
++- `attention.head_count=16`, `head_count_kv=2`, `key_length=value_length=256`
++- `attention.recurrent_layers`: true for 0-2,4-6,8-10,...,36-38 (30 blocks)
++- `attention.compress_ratios`: 4 on 3,7,...,39,40; 0 elsewhere (`indexer.top_k=2048`, 4 heads, key 128)
++- `hyper_connection.count=4`, `low_rank=256`
++- `expert_count=256`, `expert_used_count=8`, `expert_ff=512`, `shared_ff=512`
++- `ple.*`: ngram_size=3, heads_per_ngram=8, conv_kernel=4, eos=248044, image=248056,
++  `head_offsets` len 16 (0 .. 150002747), `head_vocab_sizes` ~10,000,xxx each, sum = 160,003,584 rows,
++  `layer_multipliers=[23703573157769, 20109073645365, 8052911324071]`
++- `rope.dimension_sections=[11,11,10,0]`, `freq_base=1e7`, `layer_norm_rms_epsilon=1e-6`
++
++## Mapping notes for the poly port
++
++- Qwen35 poly expects `attn_norm/post_attention_norm/attn_qkv/attn_gate/ssm_alpha/ssm_beta` naming;
++  qwen4exp uses HC norms + combined tensors. Not a rename - a dedicated loader/runtime path.
++- Combined tensors must be row-sliced into two `Dev`s, not uploaded whole:
++  `attn_qkv_gate` (8192 qkv rows + 4096 gate rows), `ssm_beta_alpha` (32 + 32),
++  `hc_*_down_inject` (256 + 4), `attn_q` (4096 query + 4096 gate).
++- Full-attention `attn_q` includes the gate (llama.cpp `build_layer_attn` views Qcur_full as query+gate).
++- QSA/indexer is deferred: dense full attention is the mathematically superset fallback.
++- PLE table (15.36 GB) cannot be memcpy'd into the ~7 GB free host RAM: the port needs mmap'd
++  gather from shard 2 (or a documented skip of `blk.1.ple.*` for the first runnable pass).
+diff --git a/docs/qwen4exp-port/tensor-layout.txt b/docs/qwen4exp-port/tensor-layout.txt
+new file mode 100644
+index 000000000..55a5fbaf9
+--- /dev/null
++++ b/docs/qwen4exp-port/tensor-layout.txt
+@@ -0,0 +1,914 @@
++# Qwen4-35B-A3B UD-Q5_K_M tensor layout
++# tensors=911
++blk.0.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.0.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.0.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.0.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.0.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.0.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.0.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.0.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.0.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.0.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.0.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.1.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.1.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.1.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.1.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.1.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.1.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.1.ple_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F16
++blk.1.ple_key.weight	shape=[np.uint64(2048), np.uint64(8192)]	type=BF16
++blk.1.ple_norm_conv.weight	shape=[np.uint64(8192)]	type=F32
++blk.1.ple_norm_key.weight	shape=[np.uint64(8192)]	type=F32
++blk.1.ple_norm_query.weight	shape=[np.uint64(8192)]	type=F32
++blk.1.ple_value.weight	shape=[np.uint64(2048), np.uint64(2048)]	type=BF16
++blk.1.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.1.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.1.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.1.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.1.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.10.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.10.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.10.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.10.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.10.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.10.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.10.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.10.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.10.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.10.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.10.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.11.attn_k_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.11.attn_q_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.11.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.11.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.11.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.11.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.11.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.11.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.11.indexer.k_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.11.indexer.k_proj.weight	shape=[np.uint64(2048), np.uint64(128)]	type=BF16
++blk.11.indexer.q_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.11.indexer.q_proj.weight	shape=[np.uint64(2048), np.uint64(512)]	type=BF16
++blk.12.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.12.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.12.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.12.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.12.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.12.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.12.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.12.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.12.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.12.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.12.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.13.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.13.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.13.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.13.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.13.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.13.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.13.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.13.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.13.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.13.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.13.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.14.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.14.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.14.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.14.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.14.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.14.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.14.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.14.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.14.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.14.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.14.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.15.attn_k_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.15.attn_q_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.15.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.15.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.15.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.15.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.15.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.15.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.15.indexer.k_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.15.indexer.k_proj.weight	shape=[np.uint64(2048), np.uint64(128)]	type=BF16
++blk.15.indexer.q_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.15.indexer.q_proj.weight	shape=[np.uint64(2048), np.uint64(512)]	type=BF16
++blk.16.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.16.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.16.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.16.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.16.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.16.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.16.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.16.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.16.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.16.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.16.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.17.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.17.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.17.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.17.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.17.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.17.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.17.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.17.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.17.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.17.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.17.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.18.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.18.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.18.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.18.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.18.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.18.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.18.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.18.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.18.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.18.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.18.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.19.attn_k_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.19.attn_q_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.19.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.19.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.19.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.19.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.19.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.19.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.19.indexer.k_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.19.indexer.k_proj.weight	shape=[np.uint64(2048), np.uint64(128)]	type=BF16
++blk.19.indexer.q_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.19.indexer.q_proj.weight	shape=[np.uint64(2048), np.uint64(512)]	type=BF16
++blk.2.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.2.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.2.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.2.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.2.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.2.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.2.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.2.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.2.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.2.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.2.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.20.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.20.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.20.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.20.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.20.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.20.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.20.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.20.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.20.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.20.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.20.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.21.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.21.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.21.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.21.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.21.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.21.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.21.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.21.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.21.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.21.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.21.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.22.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.22.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.22.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.22.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.22.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.22.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.22.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.22.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.22.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.22.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.22.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.23.attn_k_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.23.attn_q_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.23.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.23.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.23.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.23.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.23.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.23.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.23.indexer.k_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.23.indexer.k_proj.weight	shape=[np.uint64(2048), np.uint64(128)]	type=BF16
++blk.23.indexer.q_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.23.indexer.q_proj.weight	shape=[np.uint64(2048), np.uint64(512)]	type=BF16
++blk.24.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.24.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.24.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.24.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.24.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.24.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.24.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.24.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.24.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.24.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.24.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.25.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.25.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.25.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.25.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.25.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.25.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.25.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.25.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.25.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.25.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.25.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.26.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.26.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.26.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.26.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.26.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.26.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.26.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.26.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.26.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.26.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.26.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.27.attn_k_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.27.attn_q_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.27.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.27.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.27.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.27.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.27.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.27.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.27.indexer.k_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.27.indexer.k_proj.weight	shape=[np.uint64(2048), np.uint64(128)]	type=BF16
++blk.27.indexer.q_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.27.indexer.q_proj.weight	shape=[np.uint64(2048), np.uint64(512)]	type=BF16
++blk.28.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.28.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.28.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.28.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.28.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.28.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.28.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.28.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.28.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.28.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.28.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.29.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.29.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.29.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.29.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.29.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.29.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.29.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.29.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.29.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.29.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.29.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.3.attn_k_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.3.attn_q_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.3.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.3.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.3.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.3.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.3.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.3.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.3.indexer.k_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.3.indexer.k_proj.weight	shape=[np.uint64(2048), np.uint64(128)]	type=BF16
++blk.3.indexer.q_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.3.indexer.q_proj.weight	shape=[np.uint64(2048), np.uint64(512)]	type=BF16
++blk.30.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.30.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.30.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.30.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.30.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.30.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.30.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.30.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.30.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.30.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.30.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.31.attn_k_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.31.attn_q_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.31.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.31.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.31.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.31.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.31.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.31.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.31.indexer.k_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.31.indexer.k_proj.weight	shape=[np.uint64(2048), np.uint64(128)]	type=BF16
++blk.31.indexer.q_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.31.indexer.q_proj.weight	shape=[np.uint64(2048), np.uint64(512)]	type=BF16
++blk.32.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.32.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.32.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.32.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.32.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.32.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.32.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.32.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.32.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.32.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.32.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.33.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.33.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.33.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.33.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.33.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.33.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.33.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.33.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.33.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.33.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.33.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.34.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.34.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.34.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.34.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.34.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.34.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.34.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.34.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.34.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.34.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.34.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.35.attn_k_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.35.attn_q_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.35.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.35.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.35.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.35.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.35.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.35.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.35.indexer.k_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.35.indexer.k_proj.weight	shape=[np.uint64(2048), np.uint64(128)]	type=BF16
++blk.35.indexer.q_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.35.indexer.q_proj.weight	shape=[np.uint64(2048), np.uint64(512)]	type=BF16
++blk.36.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.36.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.36.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.36.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.36.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.36.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.36.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.36.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.36.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.36.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.36.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.37.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.37.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.37.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.37.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.37.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.37.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.37.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.37.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.37.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.37.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.37.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.38.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.38.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.38.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.38.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.38.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.38.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.38.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.38.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.38.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.38.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.38.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.39.attn_k_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.39.attn_q_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.39.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.39.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.39.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.39.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.39.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.39.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.39.indexer.k_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.39.indexer.k_proj.weight	shape=[np.uint64(2048), np.uint64(128)]	type=BF16
++blk.39.indexer.q_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.39.indexer.q_proj.weight	shape=[np.uint64(2048), np.uint64(512)]	type=BF16
++blk.4.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.4.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.4.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.4.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.4.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.4.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.4.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.4.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.4.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.4.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.4.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.5.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.5.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.5.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.5.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.5.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.5.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.5.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.5.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.5.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.5.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.5.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.6.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.6.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.6.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.6.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.6.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.6.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.6.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.6.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.6.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.6.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.6.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.7.attn_k_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.7.attn_q_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.7.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.7.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.7.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.7.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.7.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.7.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.7.indexer.k_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.7.indexer.k_proj.weight	shape=[np.uint64(2048), np.uint64(128)]	type=BF16
++blk.7.indexer.q_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.7.indexer.q_proj.weight	shape=[np.uint64(2048), np.uint64(512)]	type=BF16
++blk.8.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.8.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.8.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.8.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.8.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.8.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.8.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.8.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.8.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.8.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.8.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.9.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.9.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.9.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.9.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.9.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q8_0
++blk.9.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.9.ssm_a	shape=[np.uint64(32)]	type=F32
++blk.9.ssm_beta_alpha.weight	shape=[np.uint64(2048), np.uint64(64)]	type=Q8_0
++blk.9.ssm_conv1d.weight	shape=[np.uint64(4), np.uint64(8192)]	type=F32
++blk.9.ssm_dt.bias	shape=[np.uint64(32)]	type=F32
++blk.9.ssm_norm.weight	shape=[np.uint64(128)]	type=F32
++output_hc_down.weight	shape=[np.uint64(8192), np.uint64(256)]	type=Q8_0
++output_hc_norm.weight	shape=[np.uint64(8192)]	type=F32
++output_hc_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.0.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.0.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.1.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.1.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.2.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.2.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.3.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.3.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.4.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.4.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.5.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.5.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.6.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.6.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.7.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.7.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.10.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.10.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.11.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.11.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.12.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.12.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.13.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.13.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.14.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.14.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.15.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.15.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.8.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.8.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.9.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.9.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.16.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.16.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.17.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.17.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.18.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.18.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.19.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.19.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.20.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.20.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.21.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.21.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.22.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.22.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.23.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.23.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.24.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.24.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.25.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.25.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.26.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.26.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.27.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.27.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.28.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.28.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.29.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.29.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.30.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.30.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.31.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.31.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.32.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.32.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.33.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.33.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.34.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.34.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.35.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.35.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.36.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.36.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.37.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.37.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.38.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.38.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.39.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.39.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q5_K
++blk.0.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.1.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.2.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.3.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.4.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.5.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.6.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.7.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.10.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.11.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.12.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.13.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.14.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.15.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.8.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.9.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.16.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.17.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.18.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.19.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.20.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.21.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.22.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.23.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.24.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.25.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.26.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.27.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.28.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.29.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.30.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.31.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.32.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.33.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.34.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.35.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.36.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.37.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.38.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.39.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.0.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.0.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.0.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.1.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.1.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.1.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.10.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.10.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.10.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.11.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.11.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.11.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.12.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.12.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.12.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.13.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.13.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.13.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.14.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.14.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.14.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.15.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.15.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.15.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.16.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.16.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.16.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.17.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.17.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.17.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.18.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.18.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.18.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.19.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.19.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.19.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.2.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.2.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.2.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.20.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.20.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.20.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.21.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.21.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.21.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.22.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.22.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.22.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.23.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.23.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.23.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.24.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.24.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.24.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.25.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.25.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.25.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.26.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.26.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.26.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.27.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.27.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.27.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.28.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.28.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.28.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.29.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.29.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.29.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.3.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.3.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.3.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.30.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.30.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.30.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.31.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.31.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.31.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.32.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.32.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.32.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.33.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.33.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.33.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.34.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.34.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.34.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.35.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.35.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.35.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.36.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.36.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.36.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.37.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.37.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.37.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.38.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.38.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.38.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.39.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.39.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.39.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.4.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.4.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.4.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.5.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.5.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.5.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.6.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.6.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.6.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.7.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.7.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.7.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.8.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.8.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.8.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.9.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q8_0
++blk.9.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.9.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.0.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.1.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.10.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.12.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.13.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.14.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.16.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.17.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.18.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.2.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.20.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.21.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.22.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.24.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.25.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.26.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.28.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.29.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.30.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.32.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.33.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.34.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.36.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.37.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.38.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.4.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.5.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.6.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.8.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.9.attn_qkv_gate.weight	shape=[np.uint64(2048), np.uint64(12288)]	type=Q6_K
++blk.0.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.1.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.10.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.12.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.13.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.14.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.16.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.17.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.18.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.2.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.20.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.21.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.22.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.24.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.25.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.26.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.28.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.29.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.30.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.32.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.33.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.34.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.36.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.37.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.38.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.4.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.5.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.6.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.8.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.9.ssm_out.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.11.attn_k.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.11.attn_output.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.11.attn_q.weight	shape=[np.uint64(2048), np.uint64(8192)]	type=Q8_0
++blk.11.attn_v.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.15.attn_k.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.15.attn_output.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.15.attn_q.weight	shape=[np.uint64(2048), np.uint64(8192)]	type=Q8_0
++blk.15.attn_v.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.19.attn_k.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.19.attn_output.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.19.attn_q.weight	shape=[np.uint64(2048), np.uint64(8192)]	type=Q8_0
++blk.19.attn_v.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.23.attn_k.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.23.attn_output.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.23.attn_q.weight	shape=[np.uint64(2048), np.uint64(8192)]	type=Q8_0
++blk.23.attn_v.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.27.attn_k.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.27.attn_output.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.27.attn_q.weight	shape=[np.uint64(2048), np.uint64(8192)]	type=Q8_0
++blk.27.attn_v.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.3.attn_k.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.3.attn_output.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.3.attn_q.weight	shape=[np.uint64(2048), np.uint64(8192)]	type=Q8_0
++blk.3.attn_v.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.31.attn_k.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.31.attn_output.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.31.attn_q.weight	shape=[np.uint64(2048), np.uint64(8192)]	type=Q8_0
++blk.31.attn_v.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.35.attn_k.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.35.attn_output.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.35.attn_q.weight	shape=[np.uint64(2048), np.uint64(8192)]	type=Q8_0
++blk.35.attn_v.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.39.attn_k.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.39.attn_output.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.39.attn_q.weight	shape=[np.uint64(2048), np.uint64(8192)]	type=Q8_0
++blk.39.attn_v.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.7.attn_k.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.7.attn_output.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q8_0
++blk.7.attn_q.weight	shape=[np.uint64(2048), np.uint64(8192)]	type=Q8_0
++blk.7.attn_v.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q8_0
++blk.0.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.0.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.1.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.1.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.10.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.10.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.11.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.11.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.12.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.12.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.13.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.13.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.14.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.14.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.15.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.15.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.16.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.16.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.17.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.17.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.18.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.18.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.19.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.19.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.2.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.2.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.20.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.20.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.21.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.21.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.22.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.22.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.23.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.23.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.24.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.24.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.25.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.25.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.26.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.26.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.27.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.27.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.28.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.28.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.29.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.29.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.3.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.3.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.30.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.30.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.31.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.31.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.32.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.32.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.33.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.33.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.34.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.34.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.35.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.35.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.36.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.36.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.37.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.37.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.38.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.38.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.39.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.39.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.4.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.4.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.5.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.5.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.6.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.6.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.7.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.7.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.8.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.8.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.9.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.9.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q8_0
++blk.40.attn_k.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q6_K
++blk.40.attn_k_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.40.attn_output.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q6_K
++blk.40.attn_q.weight	shape=[np.uint64(2048), np.uint64(8192)]	type=Q6_K
++blk.40.attn_q_norm.weight	shape=[np.uint64(256)]	type=F32
++blk.40.attn_v.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q6_K
++blk.40.ffn_down_exps.weight	shape=[np.uint64(512), np.uint64(2048), np.uint64(256)]	type=Q6_K
++blk.40.ffn_down_shexp.weight	shape=[np.uint64(512), np.uint64(2048)]	type=Q6_K
++blk.40.ffn_gate_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q6_K
++blk.40.ffn_gate_inp.weight	shape=[np.uint64(2048), np.uint64(256)]	type=F32
++blk.40.ffn_gate_inp_shexp.weight	shape=[np.uint64(2048)]	type=F32
++blk.40.ffn_gate_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q6_K
++blk.40.ffn_up_exps.weight	shape=[np.uint64(2048), np.uint64(512), np.uint64(256)]	type=Q6_K
++blk.40.ffn_up_shexp.weight	shape=[np.uint64(2048), np.uint64(512)]	type=Q6_K
++blk.40.hc_attn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q6_K
++blk.40.hc_attn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.40.hc_attn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q6_K
++blk.40.hc_ffn_down_inject.weight	shape=[np.uint64(8192), np.uint64(260)]	type=Q6_K
++blk.40.hc_ffn_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.40.hc_ffn_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q6_K
++blk.40.indexer.k_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.40.indexer.k_proj.weight	shape=[np.uint64(2048), np.uint64(128)]	type=BF16
++blk.40.indexer.q_norm.weight	shape=[np.uint64(128)]	type=F32
++blk.40.indexer.q_proj.weight	shape=[np.uint64(2048), np.uint64(512)]	type=BF16
++blk.40.nextn.eh_proj.weight	shape=[np.uint64(4096), np.uint64(2048)]	type=Q6_K
++blk.40.nextn.enorm.weight	shape=[np.uint64(2048)]	type=F32
++blk.40.nextn.hc_head_down.weight	shape=[np.uint64(8192), np.uint64(256)]	type=Q6_K
++blk.40.nextn.hc_head_norm.weight	shape=[np.uint64(8192)]	type=F32
++blk.40.nextn.hc_head_up.weight	shape=[np.uint64(256), np.uint64(8192)]	type=Q6_K
++blk.40.nextn.hnorm.weight	shape=[np.uint64(8192)]	type=F32
++output.weight	shape=[np.uint64(2048), np.uint64(248320)]	type=Q8_0
++token_embd.weight	shape=[np.uint64(2048), np.uint64(248320)]	type=Q5_K
++per_layer_token_embd.weight	shape=[128, 160003584]	type=Q5_1  # shard 00002 only tensor
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index 37eba3a53..b00c4b94e 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -211,7 +211,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+     set_tests_properties(poly_gdn_mma_test PROPERTIES SKIP_RETURN_CODE 77)
+     # Optional model/state check; run by hand with an MTP GGUF and frozen prompt IDs.
+     add_executable(poly_gdn_mma_state_test src/poly/gdn_mma_state_test.cpp src/poly/engine.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+-                   src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp
++                   src/poly/qwen35.cpp src/poly/qwen4exp.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp
+                    src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/cpu_experts.cpp src/poly/kernels.cu
+                    src/poly/kernels_dsv4.cu src/core/conversation_memory.cpp)
+     target_include_directories(poly_gdn_mma_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+@@ -219,7 +219,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+                          ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} CUDA::cuda_driver Threads::Threads)
+   endif()
+ 
+-  add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
++  add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp src/poly/qwen4exp.cpp
+                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
+                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
+                             src/poly/spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
+@@ -245,7 +245,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+   # a read with the draft block repeats bit for bit; needs the model file, so it is run by hand:
+   # poly_draft_race_test MODEL.gguf [RUNS] [LAYER_SPLIT]
+   add_executable(poly_draft_race_test src/poly/draft_race_test.cpp src/poly/engine.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+-                                      src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
++                                      src/poly/qwen35.cpp src/poly/qwen4exp.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
+                                       src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu
+                                       src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
+                                       src/core/conversation_memory.cpp)
+@@ -257,7 +257,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+   # a layer split's greedy tokens, picked on the card and from the logits, against one card's; needs the model file,
+   # so it is run by hand: poly_layer_split_picks_test MODEL.gguf [LAYER_SPLIT] [TOKENS]
+   add_executable(poly_layer_split_picks_test src/poly/layer_split_picks_test.cpp src/poly/engine.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+-                                             src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
++                                             src/poly/qwen35.cpp src/poly/qwen4exp.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
+                                              src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu
+                                              src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
+                                              src/core/conversation_memory.cpp)
+diff --git a/engine/include/strata/poly/kernels.hpp b/engine/include/strata/poly/kernels.hpp
+index ff16e74b9..99418b0ff 100644
+--- a/engine/include/strata/poly/kernels.hpp
++++ b/engine/include/strata/poly/kernels.hpp
+@@ -79,6 +79,22 @@ void hc_mean(const float* r, float* y, int n_embd, int rows, void* stream);
+ void hc_head(const float* r, const float* fn, const float* scale, const float* base, float* mix, float* y,
+              int n_embd, int rows, float norm_eps, float hc_eps, void* stream);
+ 
++/// qwen4exp's per-layer embeddings (llama.cpp's build_ple), `rows` tokens.  key: hc * n_embd a token, the product
++/// of its table-gathered embedding with the key matrix; hidden: the token's hc * n_embd residual streams; value:
++/// n_embd a token.  One block a token and stream: its key and hidden rows RMS-normed by w_norm_key / w_norm_query,
++/// their dot over the stream scaled by 1/sqrt(n_embd), taken through sign * sqrt(max(|s|, 1e-6)) and a sigmoid to
++/// the stream's gate; the value broadcast over the streams and gated comes out as gated, and its own grouped norm
++/// (w_norm_conv) as normed.  A stream of 32 to 4096 values, in 32s.
++void ple_mix(const float* key, const float* hidden, const float* value, const float* w_norm_key,
++             const float* w_norm_query, const float* w_norm_conv, float* gated, float* normed, int hc, int n_embd,
++             int rows, float eps, void* stream);
++/// The conv of the same graph and its write into the stack: one block a group of channels of hc_dim, the tokens
++/// run in order.  state: hc_dim floats a row, the nine rows (a conv of 4 taps, dilated by 3) the call continues,
++/// oldest first, advanced here; out[c, t] = sum_k w[c * 4 + k] * x[c, t - (3 - k) * 3] goes through SiLU, and
++/// r - the call's rows of the residual stack, hc_dim floats a row - takes gated plus that SiLU.  1 to 32 tokens.
++void ple_conv_add(float* state, const float* normed, const float* gated, const float* w, float* r, int hc_dim,
++                  int rows, void* stream);
++
+ /// The three causal convolutions of a KDA layer and their SiLU.  proj: the q projections of every row, then the k,
+ /// then the v (3 * rows * d_inner); out has the same layout.  state: 3 * d_inner * (d_conv - 1) past inputs, oldest
+ /// first per channel, advanced here by `rows` tokens.  w*: (d_conv, d_inner).
+@@ -570,7 +586,8 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
+ /// out = rms_norm(o) * o_norm * silu(z), n_head * dim values a token.  qkv, alpha and beta are overwritten.
+ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+               const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+-              float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
++              float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
++              bool gate_silu = true);
+ /// The rows of several sequences in one call, each with a recurrent state of its own: sequence k has rows
+ /// [first[k], first[k] + rows[k]) of the call, its state in state[k], and snap[k], when not null, takes the state as
+ /// it is after its first row (a token and its guess).  CUDA only.
+@@ -588,7 +605,7 @@ void conv4_silu_seqs(const float* x, const SeqStates& seqs, const float* w, floa
+ void shortconv_seqs(const float* bcx, const SeqStates& seqs, const float* w, float* out, int channels, void* stream);
+ void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
+                    const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+-                   float norm_eps, void* stream);
++                   float norm_eps, void* stream, bool gate_silu = true);
+ /// conv4_silu() for a block of `rows` tokens that see each other (Clover's block guesses): a token's sum adds
+ /// input t + d of the block times right[d - 1] for d = 1 to 3, right (3, channels).  The state is only read.
+ void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 5a2bff8c7..ce61d2222 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -17,6 +17,7 @@
+ #endif
+ #include "mmq.hpp"
+ #include "qwen35.hpp"
++#include "qwen4exp.hpp"
+ #include "runtime.hpp"
+ #include "split_plan.hpp"
+ #include "strata/poly/cold_budget.hpp"
+@@ -2440,16 +2441,16 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
+     const std::string name = arch ? arch->s : std::string();
+     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
+     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
+-    if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
+-        name != "laguna" && name != "inkling2_loop" &&
+-        name != "inkling2")
+-        throw std::runtime_error("--kv q8_0 is supported for qwen35moe, kolibri1, flint, lfm2moe, laguna and "
++    const bool qwen4exp = name == "qwen4exp";
++    if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4exp && name != "kolibri1" && name != "flint" &&
++        name != "lfm2moe" && name != "laguna" && name != "inkling2_loop" && name != "inkling2")
++        throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, kolibri1, flint, lfm2moe, laguna and "
+                                  "Inkling 2 models in v1; this is a '" + name + "' model");
+     // q4_0 is Qwen35's and Inkling 2's (the other architectures read a q8_0 cache, not this one, and would run fp16
+     // without a word)
+-    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && name != "inkling2_loop" && name != "inkling2")
+-        throw std::runtime_error("--kv q4_0 is supported for qwen35moe and Inkling 2 models in v1; this is a '" + name +
+-                                 "' model");
++    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && !qwen4exp && name != "inkling2_loop" && name != "inkling2")
++        throw std::runtime_error("--kv q4_0 is supported for qwen35moe, qwen4exp and Inkling 2 models in v1; this is a '" +
++                                 name + "' model");
+     // --kv-resident streams the attention caches from host RAM: Qwen35's (kv_stage_, the pinned rows)
+     if (o.kv_resident > 0 && !qwen35)
+         throw std::runtime_error("--kv-resident is supported for qwen35moe models in v1; this is a '" + name + "' model");
+@@ -2484,6 +2485,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
+     const auto make = [&]() -> std::unique_ptr<Engine> {
+         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
+         if (qwen35) return std::make_unique<Qwen35>();
++        if (qwen4exp) return std::make_unique<Qwen4Exp>();
+         if (name == "gemma4") return std::make_unique<Gemma4>();
+         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
+         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
+@@ -4103,7 +4105,9 @@ void Engine::load(const Options& o) {
+             if (const Names* a = norm ? nullptr : tensor_alias("output_norm.weight"))
+                 for (const char* other : a->other)
+                     if (other && !norm) norm = gg_->find(other);
+-            out_norm_ = upload(norm, "output_norm.weight", n_embd_, 1, kF32);
++            // a file without an output norm (qwen4exp's final hyper-connection mixer carries it): leave the Dev
++            // empty, and the architecture that has no norm's output_rows() does not read it
++            out_norm_ = norm ? upload(norm, "output_norm.weight", n_embd_, 1, kF32) : Dev{};
+             // a file without an output matrix ties the output to the token table
+             const TensorInfo* head = gg_->find("output.weight");
+             output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,
+diff --git a/engine/src/poly/kernels.cu b/engine/src/poly/kernels.cu
+index ab26f5f36..8101a4883 100644
+--- a/engine/src/poly/kernels.cu
++++ b/engine/src/poly/kernels.cu
+@@ -3250,15 +3250,17 @@ gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ d
+         gdn_state_body(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn);
+ }
+ 
+-// One block a token and value head: the output's norm, its weights and the gate.
++// One block a token and value head: the output's norm, its weights and the gate.  Qwen3.5's gate is silu;
++// qwen4exp's is a plain sigmoid (gate_silu: false).
+ __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict__ z,
+-                               const float* __restrict__ o_norm, int dim, float norm_eps) {
++                               const float* __restrict__ o_norm, int dim, float norm_eps, bool gate_silu) {
+     __shared__ float part[8];
+     const size_t at = size_t(blockIdx.x) * dim + threadIdx.x;
+     const float o = out[at];
+     const float os = block_sum(o * o, part);
+     const float gate = z[at];
+-    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * (gate * sigmoid(gate));
++    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] *
++              (gate_silu ? gate * sigmoid(gate) : sigmoid(gate));
+ }
+ 
+ // conv4_silu_kernel for a block of tokens that see each other (Clover): a token's sum adds its next three inputs
+@@ -5454,14 +5456,14 @@ bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const
+     // if device availability unexpectedly changes after the preflight above.
+     if (!kernels::gdn_mma_try(args, stream))
+         throw std::runtime_error("GDN MMA: prepared execution became unavailable");
+-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
++    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, true);
+     return true;
+ }
+ #endif
+ 
+ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
+               const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
+-              float* snap, size_t stride, unsigned snaps) {
++              float* snap, size_t stride, unsigned snaps, bool gate_silu) {
+     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
+     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
+     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);   // a block's columns: a warp each
+@@ -5481,7 +5483,7 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
+     default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
+                                                                   snap, stride, sn);
+     }
+-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
++    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, gate_silu);
+ }
+ 
+ // A step's sequences one launch a kernel.  Of gdn_step()'s four kernels only the state's update reads a sequence's
+@@ -5499,7 +5501,7 @@ void conv4_silu_seqs(const float* x, const SeqStates& seqs, const float* w, floa
+ 
+ void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
+                    const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+-                   float norm_eps, void* stream) {
++                   float norm_eps, void* stream, bool gate_silu) {
+     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step_seqs: a head of 32 to 256 values, in 32s");
+     if (seqs.n < 1 || seqs.n > SeqStates::kMax) throw std::invalid_argument("gdn_step_seqs: 1 to 32 sequences");
+     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
+@@ -5515,7 +5517,7 @@ void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const
+     case 8: gdn_state_seqs_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+     default: gdn_state_seqs_kernel<0><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
+     }
+-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
++    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, gate_silu);
+ }
+ 
+ void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,
+@@ -5540,7 +5542,68 @@ void gdn_block(float* qkv, float* alpha, float* beta, const float* dt, const flo
+                                                                  k_heads, rows);
+     const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
+     gdn_block_out_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, s, w, out, dim, n_head, k_heads, rows);
+-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
++    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, true);
++}
++
++// qwen4exp's per-layer embeddings: one block a token and hc stream.  The stream's key and hidden rows are RMS-
++// normed, their dot gives the gate - sign(s) * sqrt(max(|s|, 1e-6)) through a sigmoid, s scaled by 1/sqrt(n_embd) -
++// and the value, the same vector for every stream, comes out gated and gated-then-normed.  The norm of the gated
++// value is the gate times the value's own, so the last two passes need no extra sums.
++__global__ void ple_mix_kernel(const float* __restrict__ key, const float* __restrict__ hidden,
++                               const float* __restrict__ value, const float* __restrict__ w_key,
++                               const float* __restrict__ w_query, const float* __restrict__ w_conv,
++                               float* __restrict__ gated, float* __restrict__ normed, int hc, int n_embd,
++                               float norm_eps) {
++    __shared__ float part[8];
++    const int t = blockIdx.x / hc, s = blockIdx.x % hc;
++    const size_t row = (size_t) t * hc * n_embd + (size_t) s * n_embd;
++    const float *kk = key + row, *hh = hidden + row, *vv = value + (size_t) t * n_embd;
++    const float *wk = w_key + (size_t) s * n_embd, *wq = w_query + (size_t) s * n_embd,
++                *wc = w_conv + (size_t) s * n_embd;
++    float mk = 0.f, mq = 0.f, mv = 0.f;
++    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
++        mk += kk[i] * kk[i];
++        mq += hh[i] * hh[i];
++        mv += vv[i] * vv[i];
++    }
++    mk = block_sum(mk, part);
++    mq = block_sum(mq, part);
++    mv = block_sum(mv, part);
++    const float rk = rsqrtf(mk / (float) n_embd + norm_eps), rq = rsqrtf(mq / (float) n_embd + norm_eps);
++    float dot = 0.f;
++    for (int i = threadIdx.x; i < n_embd; i += blockDim.x)
++        dot += kk[i] * rk * wk[i] * hh[i] * rq * wq[i];
++    dot = block_sum(dot, part);
++    const float sg = dot / sqrtf((float) n_embd);
++    const float gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(sg), 1e-6f)), sg));
++    const float rg = rsqrtf(gate * gate * (mv / (float) n_embd) + norm_eps);
++    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
++        const float g = vv[i] * gate;
++        gated[row + i] = g;
++        normed[row + i] = g * wc[i] * rg;
++    }
++}
++
++// The conv over the gated-then-normed rows and the add of build_ple: each thread keeps one channel's window -
++// the nine state rows, oldest first, then the call's new normed ones - runs the four dilated taps a token at a
++// time, adds SiLU(conv) and the gated value into r, and leaves the window's last nine rows in the state, so any
++// cutting of the tokens gives the same sums as one long conv.
++__global__ void ple_conv_add_kernel(float* __restrict__ state, const float* __restrict__ normed,
++                                    const float* __restrict__ gated, const float* __restrict__ w,
++                                    float* __restrict__ r, int hc_dim, int rows) {
++    constexpr int hist = 9;   // (4 taps - 1) * a dilation of 3
++    const int c = blockIdx.x * blockDim.x + threadIdx.x;
++    float win[hist + 32];
++    for (int j = 0; j < hist; ++j) win[j] = state[(size_t) j * hc_dim + c];
++    for (int j = 0; j < rows; ++j) win[hist + j] = normed[(size_t) j * hc_dim + c];
++    for (int i = 0; i < rows; ++i) {
++        const int a = hist + i;
++        const float out = w[c * 4] * win[a - 9] + w[c * 4 + 1] * win[a - 6] + w[c * 4 + 2] * win[a - 3] +
++                          w[c * 4 + 3] * win[a];
++        const size_t at = (size_t) i * hc_dim + c;
++        r[at] += gated[at] + out / (1.f + expf(-out));
++    }
++    for (int j = 0; j < hist; ++j) state[(size_t) j * hc_dim + c] = win[rows + j];
+ }
+ 
+ void coreset_mask(float* logits, int n_expert, int n_used, int rows, float share, void* stream) {
+@@ -5549,4 +5612,19 @@ void coreset_mask(float* logits, int n_expert, int n_used, int rows, float share
+                                                                                          rows, share);
+ }
+ 
++void ple_mix(const float* key, const float* hidden, const float* value, const float* w_norm_key,
++             const float* w_norm_query, const float* w_norm_conv, float* gated, float* normed, int hc, int n_embd,
++             int rows, float eps, void* stream) {
++    if (n_embd % WARP != 0 || n_embd > 4096)
++        throw std::invalid_argument("ple_mix: a stream of 32 to 4096 values, in 32s");
++    ple_mix_kernel<<<rows * hc, 256, 0, cs(stream)>>>(key, hidden, value, w_norm_key, w_norm_query, w_norm_conv,
++                                                       gated, normed, hc, n_embd, eps);
++}
++
++void ple_conv_add(float* state, const float* normed, const float* gated, const float* w, float* r, int hc_dim,
++                  int rows, void* stream) {
++    if (rows < 1 || rows > 32) throw std::invalid_argument("ple_conv_add: 1 to 32 tokens a call");
++    ple_conv_add_kernel<<<grid(hc_dim, 256), 256, 0, cs(stream)>>>(state, normed, gated, w, r, hc_dim, rows);
++}
++
+ }  // namespace strata::poly
+diff --git a/engine/src/poly/qwen35.cpp b/engine/src/poly/qwen35.cpp
+index 40d998976..98151d50b 100644
+--- a/engine/src/poly/qwen35.cpp
++++ b/engine/src/poly/qwen35.cpp
+@@ -731,7 +731,7 @@ void Qwen35::gdn(Block& B, int n) {
+         if (n <= SeqStates::kMax) {
+             conv4_silu_seqs(proj_, conv, fp(B.conv), qkv_, conv_dim_, st_);
+             gdn_step_seqs(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), delta, z_, fp(B.o_norm), gated_, s_dim_, v_heads_,
+-                          k_heads_, n, rms_eps_, st_);
++                          k_heads_, n, rms_eps_, st_, gate_silu_);
+             lin(B.wo, gated_, ao_, n);
+             return;
+         }
+@@ -749,17 +749,17 @@ void Qwen35::gdn(Block& B, int n) {
+                        snap ? snap + (B.past - state_) : nullptr, rec_n_, snap ? 1u : 0u);
+             gdn_step(qkv_ + c, alpha_ + h, beta_ + h, fp(B.dt), fp(B.a), seq_state(s, B.s), z_ + d, fp(B.o_norm),
+                      gated_ + d, s_dim_, v_heads_, k_heads_, m, rms_eps_, st_, snap ? snap + (B.s - state_) : nullptr,
+-                     rec_n_, snap ? 1u : 0u);
++                     rec_n_, snap ? 1u : 0u, gate_silu_);
+         }
+     } else {
+         conv4_silu(proj_, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
+                    snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
+ #ifdef STRATA_POLY_GDN_MMA
+-        if (!(gdn_mma_.enabled() && !recording_ && gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
++        if (!(gate_silu_ && gdn_mma_.enabled() && !recording_ && gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
+                                           s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0)))
+ #endif
+         gdn_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_, s_dim_, v_heads_, k_heads_, n,
+-                 rms_eps_, st_, snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_);
++                 rms_eps_, st_, snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_, gate_silu_);
+     }
+     lin(B.wo, gated_, ao_, n);
+ }
+diff --git a/engine/src/poly/qwen35.hpp b/engine/src/poly/qwen35.hpp
+index 80d3041ad..4cf3e2e38 100644
+--- a/engine/src/poly/qwen35.hpp
++++ b/engine/src/poly/qwen35.hpp
+@@ -12,7 +12,7 @@
+ 
+ namespace strata::poly {
+ 
+-class Qwen35 final : public Engine {
++class Qwen35 : public Engine {
+ public:
+     ~Qwen35() override;
+     size_t card_row_bytes() const override;
+@@ -55,7 +55,7 @@ protected:
+     int block_mask() const override { return mask_; }
+     void route_block(int il, float* scores, int n) override;
+ 
+-private:
++  protected:
+     /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
+     struct Block {
+         bool gdn = false;   ///< the gated delta net; else attention over the cache
+@@ -136,6 +136,8 @@ private:
+     const int32_t* turns(int64_t pos, int n, int64_t* first);
+ 
+     std::vector<Block> blocks_;   ///< one a layer of layers_
++    bool gate_silu_ = true;       ///< the GDN's output gate multiplies by silu(gate); a model gating with a plain
++                                  ///< sigmoid (qwen4exp) sets it false, which also keeps the GDN MMA off
+     bool clover_ = false;         ///< a Clover file (architecture clover_moe): text only, its ssm_a is A_log itself
+     int mask_ = -1;               ///< Clover's mask token, which its block of guesses is filled with; -1: no block
+     float coreset_ = 0.f;         ///< Clover: a block's tokens choose among the experts of this share of its weight
+diff --git a/engine/src/poly/qwen4exp.cpp b/engine/src/poly/qwen4exp.cpp
+new file mode 100644
+index 000000000..57a91f2af
+--- /dev/null
++++ b/engine/src/poly/qwen4exp.cpp
+@@ -0,0 +1,366 @@
++// src/poly/qwen4exp.cpp - Qwen4-35B-A3B (llama.cpp architecture "qwen4exp").
++//
++// The math is llama.cpp's qwen4exp graph, and the hyper-connection runs through the strata gr kernels, which
++// are a transcription of that graph (include/strata/kernels/gr.hpp).  The Qwen35 half - the gated delta nets,
++// the attentions, the routed experts - is inherited unchanged; see qwen4exp.hpp for what the port leaves out.
++#include "qwen4exp.hpp"
++
++#include "gguf_types.hpp"
++#include "runtime.hpp"
++#include "strata/poly/kernels.hpp"
++#include "strata/kernels/native_mmvq.hpp"
++#include "strata/quant/types.hpp"
++
++#include <algorithm>
++#include <cstdio>
++#include <stdexcept>
++
++namespace strata::poly {
++
++constexpr int kConv = 4;   // what the conv kernels are written for; Qwen35::load_geometry checks the file's tap count
++
++void Qwen4Exp::load_geometry() {
++    // The MTP block after the model's (blk.40.nextn) is not run yet: load the model without it, whatever
++    // --window says.  load_shape() probes it only when draft is on, and this runs before it.
++    opt_.draft = false;
++    Qwen35::load_geometry();   // its load_shape(): the same layers, the same GDN and attention shapes, minus one
++    hc_ = shape_i("hyper_connection.count");
++    hc_lr_ = shape_i("hyper_connection.low_rank");
++    if (hc_ < 1 || hc_ > 8 || hc_lr_ < 1)
++        throw std::runtime_error("hyper_connection.count is not 1..8 or hyper_connection.low_rank is not positive");
++    // Qwen3.5's gated delta nets gate their output with silu(gate); qwen4exp uses a plain sigmoid, and the GDN
++    // tensor-core path re-derives the silu gate, so it stays off (Qwen35::gdn() checks gate_silu_).
++    gate_silu_ = false;
++    // Pin the gr activation contract to llama.cpp's CUDA graph: BF16 weights multiplying FP32 activations.
++    kernels::gr_set_fp32_activations(true);
++    kernels::gr_set_native_mmvf(true);
++    gs_ = {n_embd_, hc_, hc_lr_};
++    hcs_.resize((size_t) n_layer_);
++    load_ple();
++    std::fprintf(stderr,
++                 "strata-poly: qwen4exp: %d residual streams; dense attention and no guesses ahead: the MTP "
++                 "block and the indexer are not run yet\n", hc_);
++}
++
++// The file's PLE manifest, read the way llama.cpp's qwen4exp load does (src/models/qwen4exp.cpp).  A file with
++// no qwen4exp.ple.layers leaves ple_il_ at -1 and the port runs without a PLE, as it did before.
++void Qwen4Exp::load_ple() {
++    const auto meta = [&](const char* key) { return meta_in(*gg_, key); };
++    const MetaValue* layers = meta("ple.layers");
++    if (!layers || layers->items.empty())
++        return;
++    if (layers->items.size() != 1)
++        throw std::runtime_error("qwen4exp: this port runs PLE at one layer, the file names several");
++    ple_il_ = (int) layers->items[0].num();
++    if (ple_il_ < 0 || ple_il_ >= n_layer_)
++        throw std::runtime_error("qwen4exp: qwen4exp.ple.layers names a layer outside the model");
++    const MetaValue *ng = meta("ple.ngram_size"), *hp = meta("ple.heads_per_ngram"),
++                    *ck = meta("ple.conv_kernel"), *eos = meta("ple.eos_token_id"),
++                    *hd = meta("embedding_length_per_layer_input");
++    if (!ng || !hp || !ck || !eos || !hd)
++        throw std::runtime_error("qwen4exp: the file names PLE layers but carries no n-gram metadata");
++    ple_ngram_ = (int) ng->num();
++    ple_heads_ = (int) hp->num();
++    ple_eos_ = (int) eos->num();
++    ple_head_dim_ = (int) hd->num();
++    if (ple_ngram_ != 3 || (int) ck->num() != kConv || ple_head_dim_ != 128 || ple_heads_ < 1)
++        throw std::runtime_error("qwen4exp: the PLE kernels are written for 3-grams, 4 conv taps and 128-value head rows");
++    const auto arr = [&](const char* key, size_t want) -> const MetaValue* {
++        const MetaValue* a = meta(key);
++        if (!a || a->items.size() != want)
++            throw std::runtime_error(std::string("qwen4exp: ") + key + " is not an array of " +
++                                     std::to_string(want));
++        return a;
++    };
++    for (const MetaValue& v : arr("ple.layer_multipliers", (size_t) ple_ngram_)->items)
++        ple_mult_.push_back(v.u);
++    const size_t heads = (size_t) (ple_ngram_ - 1) * (size_t) ple_heads_;
++    for (const MetaValue& v : arr("ple.head_offsets", heads)->items)
++        ple_offs_.push_back((int64_t) v.num());
++    for (const MetaValue& v : arr("ple.head_vocab_sizes", heads)->items)
++        ple_vocab_.push_back((int64_t) v.num());
++    const TensorInfo* t = gg_->find("per_layer_token_embd.weight");
++    if (!t || t->type != (uint32_t) strata::quant::Type::Q5_1 || (int) t->shape[0] != ple_head_dim_)
++        throw std::runtime_error("qwen4exp: PLE needs per_layer_token_embd.weight as Q5_1 rows of " +
++                                 std::to_string(ple_head_dim_) + " values");
++    ple_.n_table = (int64_t) t->shape[1];
++    ple_.row_bytes = (int) strata::quant::row_bytes((int) strata::quant::Type::Q5_1, ple_head_dim_);
++    // The rows are read straight from the shard file, not through the mapping: the Flash Next engine learned that
++    // a live mapping of the same file serializes the unbuffered reads (ngram.hpp), and a token's sixteen rows are
++    // sixteen random pages in 15+ GB.  The reader takes row 0's own byte place from the parsed tensor directory.
++    const auto [file, off] = gg_->place(gg_->data(*t));
++    if (file < 0)
++        throw std::runtime_error("qwen4exp: the PLE table is not in any opened model file");
++    ple_.reader = std::make_unique<strata::ngram::PleReader>();
++    std::string err;
++    if (!ple_.reader->open(gg_->paths()[(size_t) file], (uint64_t) off, (uint64_t) ple_.n_table, 256, 1u << 20, err,
++                           true, (uint32_t) ple_.row_bytes))
++        throw std::runtime_error("qwen4exp: opening the PLE table for direct reads failed: " + err);
++    ple_.reader->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
++    if (const TensorInfo* s = gg_->find("per_layer_token_embd.scale")) {
++        if (s->type != kTypeF32)
++            throw std::runtime_error("qwen4exp: per_layer_token_embd.scale must be F32");
++        ple_.scale = *(const float*) gg_->data(*s);   // llama.cpp scales the gathered embedding by it
++    }
++    std::fprintf(stderr,
++                 "strata-poly: qwen4exp: PLE at blk.%d: %zu head rows over n-grams 2..%d, %lld table rows of "
++                 "%d values, read direct from '%s'%s\n",
++                 ple_il_, heads, ple_ngram_, (long long) ple_.n_table, ple_head_dim_,
++                 gg_->paths()[(size_t) file].c_str(), ple_.scale != 1.0f ? ", scaled" : "");
++}
++
++void Qwen4Exp::load_layer(int il) {
++    Layer& L = layers_[(size_t) il];
++    Block& B = blocks_[(size_t) il];
++    HcPair& H = hcs_[(size_t) il];
++    auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
++    auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
++
++    // The mixers.  The gr kernels read the weights as bf16 and as the file lays them out: down's hc_lr columns,
++    // then inject's hc, in one tensor; the grouped-norm gamma is stored as (1 + w) by the pack.
++    auto load_mix = [&](Hc& h, const char* pfx) {
++        const std::string norm = std::string(pfx) + "_norm.weight", di = std::string(pfx) + "_down_inject.weight",
++                          up = std::string(pfx) + "_up.weight";
++        h.norm = upload(tensor(il, norm.c_str()), norm, (int64_t) hc_ * n_embd_, 1, kF32);
++        const Dev w = upload(tensor(il, di.c_str()), di, (int64_t) hc_ * n_embd_, (int64_t) hc_lr_ + hc_, kFloatMat);
++        const size_t row = strata::quant::row_bytes((int) w.type, (int64_t) hc_ * n_embd_);
++        h.down = Dev{w.p, w.type, w.n_in, (int) hc_lr_};
++        h.inject = Dev{(char*) w.p + (size_t) hc_lr_ * row, w.type, w.n_in, hc_};
++        h.up = upload(tensor(il, up.c_str()), up, (int64_t) hc_lr_, (int64_t) hc_ * n_embd_, kFloatMat);
++    };
++    load_mix(H.attn, "hc_attn");
++    load_mix(H.ffn, "hc_ffn");
++    if (il == 0) {   // the file's final mixer, which turns the stack into the output's rows: no injection
++        const std::string norm = "output_hc_norm.weight", down = "output_hc_down.weight", up = "output_hc_up.weight";
++        head_.norm = upload(gg_->find(norm), norm, (int64_t) hc_ * n_embd_, 1, kF32);
++        head_.down = upload(gg_->find(down), down, (int64_t) hc_ * n_embd_, hc_lr_, kFloatMat);
++        head_.inject = Dev{};
++        head_.up = upload(gg_->find(up), up, hc_lr_, (int64_t) hc_ * n_embd_, kFloatMat);
++    }
++
++    // The layers have no attn_norm and no post_attention_norm: the mixer's grouped norm is the layer's norm.
++    B.gdn = tensor(il, "attn_qkv_gate.weight") != nullptr;
++    // the attention's launches read the position on the card when they are recorded; a streamed layer's are not.
++    // PLE's layer is never recorded: its gather runs on the host beside every call's own tokens, so its launches
++    // are not the ones the next token would want replayed.
++    L.fixed = (B.gdn || kv_ring() == 0) && il != ple_il_;
++    if (il == ple_il_) {   // build_ple's weights: the products stay BF16 on the card, the norms and the conv go up as floats
++        ple_.key = upload(tensor(il, "ple_key.weight"), blk(il, "ple_key.weight"), n_embd_, (int64_t) hc_ * n_embd_,
++                          kFloatMat);
++        ple_.value = upload(tensor(il, "ple_value.weight"), blk(il, "ple_value.weight"), n_embd_, n_embd_, kFloatMat);
++        ple_.norm_key = f32("ple_norm_key.weight", (int64_t) hc_ * n_embd_);
++        ple_.norm_query = f32("ple_norm_query.weight", (int64_t) hc_ * n_embd_);
++        ple_.norm_conv = f32("ple_norm_conv.weight", (int64_t) hc_ * n_embd_);
++        ple_.conv1d = f32("ple_conv1d.weight", 4, (int64_t) hc_ * n_embd_);   // F16 in the file, taps a channel in file order
++    }
++    if (B.gdn) {
++        // the conv input's 2*k_heads*s_dim + d_inner columns and then the gate's d_inner, in one tensor
++        const Dev qk = mat("attn_qkv_gate.weight", n_embd_, conv_dim_ + d_inner_);
++        const size_t qk_row = strata::quant::row_bytes((int) qk.type, n_embd_);
++        B.wqkv = Dev{qk.p, qk.type, n_embd_, (int) conv_dim_};
++        B.wz = Dev{(char*) qk.p + (size_t) conv_dim_ * qk_row, qk.type, n_embd_, (int) d_inner_};
++        B.conv = f32("ssm_conv1d.weight", kConv, conv_dim_);
++        B.dt = f32("ssm_dt.bias", v_heads_);
++        B.a = f32("ssm_a", v_heads_);   // the pack stores the decay rate already, -exp(A_log): take it as it is
++        // beta's v_heads columns and then alpha's, in one tensor
++        const Dev ba = mat("ssm_beta_alpha.weight", n_embd_, 2 * v_heads_);
++        const size_t ba_row = strata::quant::row_bytes((int) ba.type, n_embd_);
++        B.beta = Dev{ba.p, ba.type, n_embd_, v_heads_};
++        B.alpha = Dev{(char*) ba.p + (size_t) v_heads_ * ba_row, ba.type, n_embd_, v_heads_};
++        B.o_norm = f32("ssm_norm.weight", s_dim_);
++        B.wo = mat("ssm_out.weight", d_inner_, n_embd_);
++        ++n_gdn_;
++    } else {
++        // the query projection gives every head its query and then the gate of its output
++        B.wq = mat("attn_q.weight", n_embd_, (int64_t) 2 * n_head_ * head_dim_);
++        B.wk = mat("attn_k.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
++        B.wv = mat("attn_v.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
++        B.q_norm = f32("attn_q_norm.weight", head_dim_);
++        B.k_norm = f32("attn_k_norm.weight", head_dim_);
++        B.wo = mat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
++        ++n_attn_;
++    }
++    load_moe(il);
++    B.sh_gate_inp = f32("ffn_gate_inp_shexp.weight", n_embd_);
++}
++
++void Qwen4Exp::assign_scratch() {
++    // The GDN MMA's output stage re-derives the silu gate: a plain sigmoid gate does not go through it.  Answer
++    // here, once, so that Qwen35::assign_scratch() neither enables it nor reports a capability this model has not.
++    gdn_mma_.initialize([] { return false; });
++    Qwen35::assign_scratch();
++    const size_t n = buf_rows_, g = kGrTok;
++    inj_a_ = fbuf(n * hc_);
++    inj_f_ = fbuf(n * hc_);
++    gr_x_ = fbuf(g * (size_t) hc_ * n_embd_);
++    gr_g_ = fbuf(g * (size_t) hc_ * n_embd_);
++    gr_lo_ = fbuf(g * (size_t) hc_lr_);
++    // the gr fallback's single-token scratch: gr_read checks ws.bytes, and a null carve only says "not yet" in
++    // the pass that counts the scratch instead of writing it
++    kernels::gr_workspace_init(gs_, fbuf((kernels::gr_workspace_bytes(gs_) + sizeof(float) - 1) / sizeof(float)), ws_);
++    if (ple_il_ >= 0) {   // the PLE's round: 16 tokens' gather, products and conv outputs; the conv's own nine
++                          // rows live outside the scratch, which is re-laid for the batch layouts
++        const size_t g = kPleTok, hc_dim = (size_t) hc_ * n_embd_;
++        ple_.emb = fbuf(g * (size_t) n_embd_);
++        ple_.keyv = fbuf(g * hc_dim);
++        ple_.valv = fbuf(g * (size_t) n_embd_);
++        ple_.gated = fbuf(g * hc_dim);
++        ple_.normed = fbuf(g * hc_dim);
++    }
++}
++
++void Qwen4Exp::hc_read(const Hc& H, float* mixed, float* inj, int first, int n) {
++    for (int t = 0; t < n; t += kGrTok) {
++        const int m = std::min(kGrTok, n - t);
++        kernels::gr_read_multi(r_ + (size_t) (first + t) * r_row(), fp(H.norm), (const uint16_t*) H.down.p,
++                               (const uint16_t*) H.up.p, H.inject.p ? (const uint16_t*) H.inject.p : nullptr,
++                               rms_eps_, gs_, ws_, gr_x_, gr_lo_, gr_g_, mixed + (size_t) t * n_embd_,
++                               inj ? inj + (size_t) t * hc_ : nullptr, m, st_);
++    }
++}
++
++void Qwen4Exp::hc_write(const float* block_out, const float* inj, int first, int n) {
++    for (int t = 0; t < n; t += kGrTok) {
++        const int m = std::min(kGrTok, n - t);
++        kernels::gr_write_multi(r_ + (size_t) (first + t) * r_row(), block_out + (size_t) t * n_embd_,
++                                inj + (size_t) t * hc_, gs_, r_ + (size_t) (first + t) * r_row(), m, st_);
++    }
++}
++
++void Qwen4Exp::layer_head(Layer& L, int il, int n) {
++    Block& B = blocks_[(size_t) il];
++    const HcPair& H = hcs_[(size_t) il];
++    if (block_pass_)   // Clover's block of guesses over the plain residual: this model has a stack, not one vector
++        throw std::logic_error("qwen4exp does not run a block's guesses over a stack of residual streams");
++    if (il == ple_il_)
++        ple_apply(n);   // build_ple acts on the stack ahead of its mix (llama.cpp qwen4exp.cpp, L515)
++    hc_read(H.attn, xn_, inj_a_, 0, n);   // the block's input as gr_read mixed it: the norm is inside the mixer
++    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
++    dbg("attn_in", il, xn_, n_embd_);
++    if (B.gdn)
++        gdn(B, n);
++    else
++        attn(B, il, pos_, n);
++    dbg("attn", il, ao_, n_embd_);
++    hc_write(ao_, inj_a_, 0, n);   // build_hc_combine: every stream takes the block's output, weighted per stream
++    hc_read(H.ffn, xn_, inj_f_, 0, n);
++    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
++    dbg("ffn_in", il, xn_, n_embd_);
++    if (!batched(L, n)) moe_router(L, n);
++}
++
++void Qwen4Exp::layer_tail(Layer&, int, int n) { hc_write(fo_, inj_f_, 0, n); }
++
++void Qwen4Exp::output_rows(int first, int rows, float* h) {
++    // the file has no output_norm: the final mixer carries the norm (llama.cpp norms over the stack there)
++    hc_read(head_, h, nullptr, first, rows);
++}
++
++// The table reader's statistics, reported the way Flash Next reports its n-gram reads.
++Qwen4Exp::~Qwen4Exp() {
++    if (ple_.reader && ple_.reader->is_open()) {
++        const auto s = ple_.reader->snapshot();
++        std::fprintf(stderr,
++                     "strata-poly: qwen4exp: PLE table: %llu rows asked, %llu from the row cache, %llu SSD reads "
++                     "of %llu bytes, %lld rows cached, collect waited %.1f ms\n",
++                     (unsigned long long) s.requests, (unsigned long long) s.cache_hits,
++                     (unsigned long long) s.reads, (unsigned long long) s.bytes,
++                     (long long) ple_.reader->cache_size(), s.wait_us / 1000.0);
++    }
++}
++
++// llama.cpp's llm_graph_input_qwen4exp_ple::set_input does the row hashes on the host from the batch's own
++// tokens; the same is done here from tok_ and the port's record of the bound sequence's tokens by position.
++// A batched step() hands rows to several sequences at once, so it has no one history to hash against, and PLE
++// - like the GDN states of the step kernels - stays out of it.
++void Qwen4Exp::ple_apply(int n) {
++    if (!tok_ || rows_of_) {
++        if (!ple_skipped_) {
++            ple_skipped_ = true;
++            std::fprintf(stderr, "strata-poly: qwen4exp: a batched step has no single token history: PLE stays off there\n");
++        }
++        return;
++    }
++    const int64_t start = pos_;
++    const size_t hc_dim = (size_t) hc_ * n_embd_;
++    if (!ple_.state) {   // the buffers, asked for once: the conv's rows on the card, the gather's pinned on the host
++        ple_.state = (float*) dmalloc(9 * hc_dim * sizeof(float), "the PLE conv state");
++        ple_.h_emb = (float*) hmalloc(kPleTok * (size_t) n_embd_ * sizeof(float), "the PLE gather");
++        ple_.raw = (uint8_t*) hmalloc(kPleTok * (size_t) ple_offs_.size() * (size_t) ple_.row_bytes,
++                                      "the PLE rows");
++    }
++    if (start == 0) {   // a new sequence: the conv starts from zeros and no token has a predecessor
++        ple_toks_.clear();
++        ck(cudaMemsetAsync(ple_.state, 0, 9 * hc_dim * sizeof(float), cs(st_)), "ple reset");
++    }
++    if ((size_t) (start + n) > ple_toks_.size())
++        ple_toks_.resize((size_t) (start + n));
++    for (int i = 0; i < n; ++i)
++        ple_toks_[(size_t) (start + i)] = tok_[i];
++    const int heads = (int) ple_offs_.size();
++    for (int t0 = 0; t0 < n; t0 += kPleTok) {
++        const int m = std::min(kPleTok, n - t0);
++        // one reader request for the whole chunk: pages deduplicated, sorted, and read with its full queue depth
++        // while the GPU is still busy, then collected (PleReader::gather_batch's own pattern).
++        ple_idx_.resize((size_t) m * (size_t) heads);
++        for (int i = 0; i < m; ++i)
++            ple_rows(start + t0 + i, tok_[t0 + i], ple_idx_.data() + (size_t) i * (size_t) heads);
++        std::string err;
++        const auto ticket = ple_.reader->issue(ple_idx_.data(), (size_t) m * (size_t) heads, ple_.raw);
++        if (!ple_.reader->collect(ticket, err))
++            throw std::runtime_error("qwen4exp: a PLE table read failed: " + err);
++        for (int i = 0; i < m; ++i)   // head after head, as llama.cpp's gather lays the embedding out
++            for (int h = 0; h < heads; ++h) {
++                float* out = ple_.h_emb + (size_t) i * (size_t) n_embd_ + (size_t) h * (size_t) ple_head_dim_;
++                type_to_floats((uint32_t) strata::quant::Type::Q5_1,
++                               ple_.raw + ((size_t) i * (size_t) heads + (size_t) h) * (size_t) ple_.row_bytes, out,
++                               ple_head_dim_);
++                if (ple_.scale != 1.0f)
++                    for (int v = 0; v < ple_head_dim_; ++v)
++                        out[v] *= ple_.scale;
++            }
++        ck(cudaMemcpyAsync(ple_.emb, ple_.h_emb, (size_t) m * n_embd_ * sizeof(float), cudaMemcpyHostToDevice,
++                           cs(st_)), "ple emb");
++        gemv_pair(1, ple_.key.p, ple_.value.p, ple_.emb, ple_.keyv, ple_.valv, n_embd_, (int) hc_dim, n_embd_, m,
++                  st_);
++        ple_mix(ple_.keyv, r_ + (size_t) t0 * r_row(), ple_.valv, fp(ple_.norm_key), fp(ple_.norm_query),
++                fp(ple_.norm_conv), ple_.gated, ple_.normed, hc_, n_embd_, m, rms_eps_, st_);
++        if (t0 == 0)   // --dump-layers: token 0's intermediates, named as the CPU reference prints them
++            dbg("ple_gated", ple_il_, ple_.gated, (int) hc_dim);
++        ple_conv_add(ple_.state, ple_.normed, ple_.gated, (const float*) ple_.conv1d.p,
++                     r_ + (size_t) t0 * r_row(), (int) hc_dim, m, st_);
++        if (t0 == 0) {
++            dbg("ple_normed", ple_il_, ple_.normed, (int) hc_dim);
++            dbg("ple_res", ple_il_, r_ + (size_t) t0 * r_row(), (int) hc_dim);   // the stack after the PLE's adds
++        }
++    }
++}
++
++// The rows the n-grams 2..3 hash to, in head order: ngram_rows' rules, kept from the Flash Next engine's
++// transcription of llama.cpp's set_input - XOR of token*multiplier over the window's prefixes, `%` a head's own
++// vocabulary size (not a mask), a missing predecessor TOKEN_NULL and an EOS cutting that position and every older
++// one, the token's own EOS not cutting its own context.
++void Qwen4Exp::ple_rows(int64_t pos, int32_t tok, uint32_t* out16) const {
++    int64_t ctx[3] = {tok, ple_eos_, ple_eos_};
++    bool cut = false;
++    for (int s = 1; s < 3; ++s) {
++        const int64_t p = pos - s;
++        const int32_t pt = p < 0 ? -1 : ple_toks_[(size_t) p];
++        ctx[s] = cut || pt < 0 || pt == ple_eos_ ? ple_eos_ : pt;
++        cut = cut || pt < 0 || pt == ple_eos_;
++    }
++    int h = 0;
++    for (int ng = 2; ng <= ple_ngram_; ++ng) {
++        uint64_t mixed = (uint64_t) (uint32_t) ctx[0] * ple_mult_[0];
++        for (int j = 1; j < ng; ++j)
++            mixed ^= (uint64_t) (uint32_t) ctx[j] * ple_mult_[j];
++        for (int g = 0; g < ple_heads_; ++g, ++h) {
++            const int64_t row = (int64_t) (mixed % (uint64_t) ple_vocab_[h]) + ple_offs_[h];
++            if (row < 0 || row >= ple_.n_table)
++                throw std::runtime_error("qwen4exp: a PLE head hashed outside the table");
++            out16[h] = (uint32_t) row;
++        }
++    }
++}
++
++}  // namespace strata::poly
+diff --git a/engine/src/poly/qwen4exp.hpp b/engine/src/poly/qwen4exp.hpp
+new file mode 100644
+index 000000000..f94ca41c7
+--- /dev/null
++++ b/engine/src/poly/qwen4exp.hpp
+@@ -0,0 +1,129 @@
++// src/poly/qwen4exp.hpp - Qwen4-35B-A3B (llama.cpp architecture "qwen4exp").
++//
++// Qwen35's stack - 41 layers, an attention every fourth from the third - routed experts with a shared expert -
++// with hyper-connections instead of the plain residual: the engine keeps a stack of hc residual streams
++// (streams() = hc), and every layer collapses the stack to the one vector its block consumes (gr_read: a grouped
++// norm, a down/up mix through a rank-hc_lr bottleneck, and per-stream injection weights) and scatters the block's
++// output back into the streams (gr_write, weighted 2*sigmoid).  The strata gr family
++// (include/strata/kernels/gr.hpp) is a transcription of llama.cpp's build_hc_mix / build_hc_combine, and the
++// file's layers have no attn_norm and no post_attention_norm: the grouped norm lives inside the mixers.
++//
++// The PLE of llama.cpp's graph - the n-gram gather over the file's per_layer_token_embd table and everything that
++// follows it - runs at the layers the file names in qwen4exp.ple.layers, here blk.1: the row hashes are computed
++// on the host beside the call's tokens, the 16 head rows of a token come straight from the shard file through
++// strata::ngram::PleReader - the same direct-from-SSD read with a bounded row cache that Flash Next's engine uses
++// for its n-gram table - dequantize into a pinned buffer, and the key/value products, the gate, the gated value
++// and the dilated conv run through gemv_pair and the strata ple kernels on its rows of r_
++// (docs/qwen4exp-port/PLE.md).  A batched step(), where a row belongs to no single token history, leaves it out.
++//
++// What the port does not run yet: the MTP block (draft is forced off) and the QSA indexer of the attention from
++// the twelfth on.  The indexer picks top_k 2048 keys a query, so below 2048 tokens of context it picks every key
++// and dense attention gives the same sums - a 75-token run matched llama.cpp's greedy output token for token.
++// Past top_k the port reads keys llama.cpp would mask, and the outputs part there.  Everything the engine does
++// run follows llama.cpp's kernels.
++//
++// The file gives the GDN's weights fused: attn_qkv_gate holds the conv input and the output gate side by side,
++// ssm_beta_alpha the two gates.  They upload as one tensor and the Block reads them as views: an offset into the
++// upload and a shorter output width (docs/qwen4exp-port/TENSOR-MAP.md).  The hyper-connection weights upload as
++// BF16 whatever the file's type, because the gr kernels read bf16 weights.
++#pragma once
++
++#include "qwen35.hpp"
++#include "strata/kernels/gr.hpp"
++#include "strata/ngram/ple_reader.hpp"
++
++#include <memory>
++
++namespace strata::poly {
++
++class Qwen4Exp final : public Qwen35 {
++  public:
++    ~Qwen4Exp() override;   ///< one line of the table reader's statistics, when a PLE ran
++
++  protected:
++    void load_geometry() override;
++    void load_layer(int il) override;
++    void assign_scratch() override;
++    int streams() const override { return hc_; }
++    void layer_head(Layer& L, int il, int n) override;
++    void layer_tail(Layer& L, int il, int n) override;
++    void output_rows(int first, int rows, float* h) override;
++
++  private:
++    /// One mixer of the file's manifest layouts: the grouped-norm gamma (stored as 1 + w), the down's columns,
++    /// the inject's columns that follow them in the same tensor, and the up.  The down/inject pair is one upload
++    /// split at column hc_lr; the up is its own tensor.
++    struct Hc {
++        Dev norm;         ///< f32 [hc*n_embd]
++        Dev down;         ///< bf16 [hc*n_embd, hc_lr]
++        Dev inject;       ///< bf16 [hc*n_embd, hc], null for the final mixer, which gates no write-back
++        Dev up;           ///< bf16 [hc_lr, hc*n_embd]
++    };
++
++    struct HcPair {
++        Hc attn, ffn;
++    };
++
++    static constexpr int kGrTok = 8;   ///< the gr multi kernels take at most 8 tokens a launch
++    static constexpr int kPleTok = 16;   ///< the PLE's gather, products and conv take at most this many a round
++
++    std::vector<HcPair> hcs_;   ///< one a layer of layers_: its attention's mixer and its FFN's
++    Hc head_;                  ///< the file's final mixer, which turns the residual stack into output rows
++
++    int hc_ = 0, hc_lr_ = 0;   ///< hyper_connection.count / .low_rank
++
++    strata::kernels::GrShapes gs_;
++    strata::kernels::GrWorkspace ws_;   ///< what the single-token fallback of a gr_read needs, carved from scratch
++
++    // The PLE the file asks for at one layer: the table's rows read straight from the SSD the way the Flash Next
++    // engine reads its n-gram table (strata::ngram::PleReader: O_DIRECT page reads, a bounded row cache, a keep-
++    // alive), its weights on the card, and the kernels' buffers beside the scratch.  load_ple() fills the manifest
++    // from the metadata; the layer keeps nothing when the file names no PLE layer.
++    struct Ple {
++        Dev key, value;                        ///< BF16 on the card: [n_embd, hc * n_embd] and [n_embd, n_embd]
++        Dev norm_key, norm_query, norm_conv;   ///< F32 [hc * n_embd]
++        Dev conv1d;                            ///< F32 [4, hc * n_embd]: 4 taps a channel, the channels in a row
++        std::unique_ptr<strata::ngram::PleReader> reader;   ///< the table's rows, read direct from the shard file
++        int64_t n_table = 0;                   ///< the table's rows
++        int row_bytes = 0;                     ///< one raw table row in the file: a Q5_1 row of head_dim values
++        float scale = 1.0f;                    ///< per_layer_token_embd.scale, when the file has one
++        float* h_emb = nullptr;                ///< pinned host: kPleTok gathered embeddings, asked for once
++        uint8_t* raw = nullptr;                ///< pinned host: kPleTok * 16 raw rows, the reader's landing place
++        float* emb = nullptr;                  ///< the same on the card
++        float *keyv = nullptr, *valv = nullptr;      ///< a round's key and value products
++        float *gated = nullptr, *normed = nullptr;   ///< ple_mix's outputs, hc * n_embd a token
++        float* state = nullptr;                ///< the conv's nine rows before the call, oldest first
++    };
++    Ple ple_;
++    int ple_il_ = -1;                        ///< the layer PLE runs at, -1 for a file that names none
++    int ple_ngram_ = 0, ple_heads_ = 0, ple_eos_ = 0, ple_head_dim_ = 0;   ///< .ple.ngram_size et al.
++    std::vector<uint64_t> ple_mult_;         ///< .ple.layer_multipliers, one a n-gram length
++    std::vector<int64_t> ple_offs_, ple_vocab_;   ///< the heads' table places, in head order
++    std::vector<uint32_t> ple_idx_;          ///< a round's 16 row indices a token, the reader's request
++    std::vector<int32_t> ple_toks_;          ///< the bound sequence's tokens by position, for the hashes
++    bool ple_skipped_ = false;               ///< the one report of a batched step leaving PLE out
++
++    /// The file's PLE manifest: the layer, the n-gram metadata and the place of the row table.  load_geometry's
++    /// own, once, before any layer is loaded.
++    void load_ple();
++    /// build_ple over the call's rows [0, n) of r_: gather, products, gate, conv and the add, kPleTok at a time.
++    void ple_apply(int n);
++    /// The 16 table rows the n-grams of the token at `pos` hash to, head order (ngram_rows' own rules).
++    void ple_rows(int64_t pos, int32_t tok, uint32_t* out16) const;
++
++    // device scratch beside Qwen35's, which these feed
++    float* inj_a_ = nullptr;   ///< the injection weights a write-back gates by: the attention's and the FFN's
++    float* inj_f_ = nullptr;   ///< hc a row
++    float *gr_x_ = nullptr, *gr_g_ = nullptr;   ///< a chunk's unrounded streams and their gated values
++    float* gr_lo_ = nullptr;                    ///< a chunk's SiLU bottleneck
++
++    size_t r_row() const { return (size_t) streams() * n_embd_; }
++
++    /// gr_read over the rows [first, first + n) of r_ in chunks of kGrTok: the stack collapses to `mixed`, one
++    /// row of n_embd a token, and its injection weights to `inj` (null: the mixer writes nothing back).
++    void hc_read(const Hc& H, float* mixed, float* inj, int first, int n);
++    /// gr_write over the same rows: block_out's row a token into every stream, weighted by inj.
++    void hc_write(const float* block_out, const float* inj, int first, int n);
++};
++
++}  // namespace strata::poly
+diff --git a/terminal/tools/strata_tokenizer.py b/terminal/tools/strata_tokenizer.py
+index e27e9f83d..2d9713db6 100644
+--- a/terminal/tools/strata_tokenizer.py
++++ b/terminal/tools/strata_tokenizer.py
+@@ -163,10 +163,10 @@ GPT4O_PATTERN = (
+ 
+ PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,   # every other name: QWEN35_PATTERN, as before
+                 "gemma4": GEMMA4_PATTERN, "lfm2": GLM4_PATTERN, "kolibri1": QWEN2_PATTERN,
+-                "qwen2": QWEN2_PATTERN, "inkling2": GPT4O_PATTERN}
++                "qwen2": QWEN2_PATTERN, "qwen4": QWEN35_PATTERN, "inkling2": GPT4O_PATTERN}
+ PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE, "flint": FLINT_SEQUENCE,
+                  "laguna": LAGUNA_SEQUENCE}
+-IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2")
++IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2", "qwen4")
+ RAW = ("gemma4",)                      # vocabularies of UTF-8 pieces
+ MODELS = {"gpt2": None, "gemma4": "gemma4"}   # tokenizer.ggml.model -> the pre-tokenizer it implies, if any
+ 
+-- 
+2.53.0
+
